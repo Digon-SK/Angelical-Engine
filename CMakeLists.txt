@@ -48,14 +48,16 @@ FetchContent_Declare(vma
     GIT_SHALLOW    TRUE
     SOURCE_SUBDIR  _no_cmake_)
 
-# --- GLFW (ventana + input)
-set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
-set(GLFW_INSTALL OFF CACHE BOOL "" FORCE)
-FetchContent_Declare(glfw
-    GIT_REPOSITORY https://github.com/glfw/glfw.git
-    GIT_TAG        3.4
+# --- SDL3 (ventana + input), enlazado estatico: no hace falta copiar SDL3.dll junto al ejecutable
+set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+set(SDL_STATIC ON CACHE BOOL "" FORCE)
+set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(sdl3
+    GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
+    GIT_TAG        release-3.4.22
     GIT_SHALLOW    TRUE)
 
 # --- GLM (matematicas)
@@ -77,7 +79,7 @@ FetchContent_Declare(box3d
     GIT_TAG        v0.1.0
     GIT_SHALLOW    TRUE)
 
-FetchContent_MakeAvailable(vulkan_headers volk vma glfw glm box3d)
+FetchContent_MakeAvailable(vulkan_headers volk vma sdl3 glm box3d)
 
 # --- Compilador de shaders: usa glslc/glslangValidator del Vulkan SDK si existe,
 #     si no, compila glslang desde codigo fuente.

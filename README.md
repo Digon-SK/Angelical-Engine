@@ -10,7 +10,7 @@ hardware actual a cientos de FPS. Repositorio privado; lo usa el juego **Kiri** 
 - `engine/`: la biblioteca `hz_engine` (núcleo, plataforma, RHI de Vulkan, render, mundo, animación,
   física y menú de depuración).
 - `shaders/`: GLSL que se compila a SPIR-V en cada build (`bin/shaders/*.spv`).
-- `CMakeLists.txt`: descarga las dependencias (Vulkan-Headers, volk, VMA, GLFW, glm, Box3D y, si no hay
+- `CMakeLists.txt`: descarga las dependencias (Vulkan-Headers, volk, VMA, SDL3, glm, Box3D y, si no hay
   Vulkan SDK, glslang) y crea `hz_engine` y `hz_shaders`.
 
 ## Compilar
@@ -30,7 +30,7 @@ CMake y Ninja). No hace falta el Vulkan SDK.
 ```
 engine/
   core/      Log, Config (.ini), Timer, JobSystem, MathUtil
-  platform/  Window (GLFW), Input
+  platform/  Window (SDL3), Input (codigos hz::Key / hz::MouseButton, mismos valores que GLFW)
   rhi/       Device, Swapchain, Resources (VMA), Pipeline (render passes, layouts, descriptores)
   world/     Noise, TerrainGenerator, TerrainSystem (LOD), DayNightCycle
   render/    Renderer, PostProcess, RenderSettings, Camera, MeshLibrary

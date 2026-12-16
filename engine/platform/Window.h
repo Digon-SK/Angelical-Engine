@@ -2,9 +2,12 @@
 #include "core/Types.h"
 #include <string>
 
-struct GLFWwindow;
+struct SDL_Window;
+union SDL_Event;
 
 namespace hz {
+class Input;
+
 struct WindowDesc {
     std::string title = "Angelical Engine";
     u32 width = 1600;
@@ -17,29 +20,35 @@ public:
     bool create(const WindowDesc& desc);
     void destroy();
     void pollEvents();
-    bool shouldClose() const;
-    void requestClose();
+    bool shouldClose() const { return m_shouldClose; }
+    void requestClose() { m_shouldClose = true; }
     void setTitle(const std::string& title);
     void toggleFullscreen();
     void setCursorCaptured(bool captured);
     bool cursorCaptured() const { return m_cursorCaptured; }
 
-    // Tamano en pixeles del framebuffer (puede ser 0 al minimizar)
-    u32 width() const { return m_width; }
-    u32 height() const { return m_height; }
+    // Tamano en pixeles del framebuffer (0 al minimizar)
+    u32 width() const { return m_minimized ? 0 : m_width; }
+    u32 height() const { return m_minimized ? 0 : m_height; }
     bool consumeResized() {
         bool r = m_resized;
         m_resized = false;
         return r;
     }
-    GLFWwindow* handle() const { return m_window; }
+    SDL_Window* handle() const { return m_window; }
+
+    // Input que recibe los eventos de teclado y raton (Input::attach); nullptr = ninguno
+    void setInput(Input* input) { m_input = input; }
 
 private:
-    static void onFramebufferSize(GLFWwindow* w, int width, int height);
-    GLFWwindow* m_window = nullptr;
+    void handleEvent(const SDL_Event& e);
+    SDL_Window* m_window = nullptr;
+    Input* m_input = nullptr;
     u32 m_width = 0, m_height = 0;
     bool m_resized = false;
+    bool m_minimized = false;
+    bool m_shouldClose = false;
     bool m_cursorCaptured = false;
-    int m_windowedRect[4] = {100, 100, 1600, 900};
+    bool m_vulkanLoaded = false;
 };
 } // namespace hz
