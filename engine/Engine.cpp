@@ -1,5 +1,6 @@
 #include "Engine.h"
 #include "core/Timer.h"
+#include <SDL3/SDL_messagebox.h>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -58,16 +59,27 @@ int Engine::run(Application& app, int argc, char** argv) {
     }
 
     JobSystem::get().init(u32(std::max(0, config.getInt("engine.worker_threads", 0))));
+    // Fallo al arrancar: los hilos del JobSystem deben pararse antes de salir (un std::thread
+    // activo al destruirse aborta el proceso). Fuera de las pruebas automaticas se avisa con un
+    // dialogo: sin consola, el jugador no veria el registro.
+    auto fail = [&](const char* msg) {
+        HZ_ERROR("%s", msg);
+        if (!std::getenv("HZ_NO_INPUT"))
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, app.title().c_str(), msg, window.handle());
+        window.destroy();
+        JobSystem::get().shutdown();
+#if defined(_WIN32)
+        timeEndPeriod(1);
+#endif
+        return 1;
+    };
 
     WindowDesc wd;
     wd.title = app.title();
     wd.width = u32(config.getInt("window.width", 1600));
     wd.height = u32(config.getInt("window.height", 900));
     wd.fullscreen = config.getBool("window.fullscreen", false);
-    if (!window.create(wd)) {
-        HZ_ERROR("No se pudo crear la ventana");
-        return 1;
-    }
+    if (!window.create(wd)) return fail("No se pudo crear la ventana.");
     if (!std::getenv("HZ_NO_INPUT")) input.attach(window);  // capturas automaticas: sin teclado ni raton
 
     TerrainParams tp;
@@ -85,9 +97,8 @@ int Engine::run(Application& app, int argc, char** argv) {
     }
 
     if (!renderer.init(window, settings, terrain, validation)) {
-        HZ_ERROR("No se pudo inicializar Vulkan");
-        window.destroy();
-        return 1;
+        return fail("No se pudo inicializar Vulkan: la GPU o el driver no cumplen los requisitos del motor "
+                    "(Vulkan 1.2 y las caracteristicas obligatorias). El registro indica que falta.");
     }
     physics.init(terrain);
     foliage.init(terrain, tp.seed);

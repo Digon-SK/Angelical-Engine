@@ -28,7 +28,7 @@ option(HZ_ENABLE_VALIDATION "Activar capas de validacion de Vulkan por defecto" 
 include(FetchContent)
 set(FETCHCONTENT_QUIET OFF)
 
-# --- Vulkan headers (no hace falta el SDK: el loader se carga en runtime con volk)
+# --- Vulkan headers fijados (el loader se carga en runtime con volk; no hace falta vulkan-1.lib)
 FetchContent_Declare(vulkan_headers
     GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git
     GIT_TAG        vulkan-sdk-1.3.296.0
@@ -81,30 +81,16 @@ FetchContent_Declare(box3d
 
 FetchContent_MakeAvailable(vulkan_headers volk vma sdl3 glm box3d)
 
-# --- Compilador de shaders: usa glslc/glslangValidator del Vulkan SDK si existe,
-#     si no, compila glslang desde codigo fuente.
-find_program(HZ_GLSLANG glslangValidator HINTS $ENV{VULKAN_SDK}/Bin $ENV{VULKAN_SDK}/bin)
-if(HZ_GLSLANG)
-    message(STATUS "Usando glslangValidator del sistema: ${HZ_GLSLANG}")
-    set(HZ_GLSLANG_CMD ${HZ_GLSLANG})
-    set(HZ_GLSLANG_DEP "")
-else()
-    message(STATUS "glslangValidator no encontrado: se compilara glslang desde codigo fuente")
-    set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
-    set(ENABLE_GLSLANG_BINARIES ON CACHE BOOL "" FORCE)
-    set(ENABLE_HLSL OFF CACHE BOOL "" FORCE)
-    set(ENABLE_CTEST OFF CACHE BOOL "" FORCE)
-    set(GLSLANG_TESTS OFF CACHE BOOL "" FORCE)
-    set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
-    set(BUILD_EXTERNAL OFF CACHE BOOL "" FORCE)
-    FetchContent_Declare(glslang
-        GIT_REPOSITORY https://github.com/KhronosGroup/glslang.git
-        GIT_TAG        vulkan-sdk-1.3.296.0
-        GIT_SHALLOW    TRUE)
-    FetchContent_MakeAvailable(glslang)
-    set(HZ_GLSLANG_CMD $<TARGET_FILE:glslang-standalone>)
-    set(HZ_GLSLANG_DEP glslang-standalone)
+# --- Vulkan SDK obligatorio: el compilador de shaders sale del SDK (no hay alternativa)
+if(NOT DEFINED ENV{VULKAN_SDK})
+    message(FATAL_ERROR "Se requiere el Vulkan SDK (https://vulkan.lunarg.com/sdk/home) con la variable "
+                        "de entorno VULKAN_SDK definida.")
 endif()
+find_program(HZ_GLSLANG_CMD glslangValidator
+    HINTS $ENV{VULKAN_SDK}/Bin $ENV{VULKAN_SDK}/bin
+    NO_DEFAULT_PATH
+    REQUIRED)
+message(STATUS "Vulkan SDK: $ENV{VULKAN_SDK} (glslangValidator: ${HZ_GLSLANG_CMD})")
 
 add_subdirectory(engine)
 add_subdirectory(shaders)

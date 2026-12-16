@@ -1,4 +1,4 @@
-# Compila GLSL -> SPIR-V en tiempo de build (target Vulkan 1.1 para soportar GPUs antiguas)
+# Compila GLSL -> SPIR-V en tiempo de build (target Vulkan 1.2, el minimo del motor)
 set(HZ_SHADER_OUT ${CMAKE_BINARY_DIR}/bin/shaders)
 file(MAKE_DIRECTORY ${HZ_SHADER_OUT})
 file(GLOB HZ_SHADER_INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/*.glsl)
@@ -17,9 +17,9 @@ function(hz_shader SRC OUT)
     set(OUTPUT_FILE ${HZ_SHADER_OUT}/${OUT})
     add_custom_command(
         OUTPUT ${OUTPUT_FILE}
-        COMMAND ${HZ_GLSLANG_CMD} -V --target-env vulkan1.1 -I${CMAKE_CURRENT_SOURCE_DIR} ${DEFS}
+        COMMAND ${HZ_GLSLANG_CMD} -V --target-env vulkan1.2 -I${CMAKE_CURRENT_SOURCE_DIR} ${DEFS}
                 -o ${OUTPUT_FILE} ${CMAKE_CURRENT_SOURCE_DIR}/${SRC}
-        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${SRC} ${HZ_SHADER_INCLUDES} ${HZ_GLSLANG_DEP}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${SRC} ${HZ_SHADER_INCLUDES}
         COMMENT "GLSL -> SPIR-V: ${OUT}"
         VERBATIM)
     set(HZ_SPIRV_OUTPUTS ${HZ_SPIRV_OUTPUTS} ${OUTPUT_FILE} PARENT_SCOPE)
@@ -30,30 +30,23 @@ hz_shader(fullscreen.vert      fullscreen.vert.spv)
 hz_shader(sky.frag             sky.frag.spv)
 hz_shader(terrain.vert         terrain.vert.spv)
 hz_shader(terrain.frag         terrain.frag.spv)
-hz_shader(terrain.frag         terrain_emul.frag.spv DEFINES VERTEX_EMULATION=1)
 hz_shader(terrain.vert         terrain_shadow.vert.spv DEFINES SHADOW_PASS=1)
 hz_shader(mesh.vert            mesh.vert.spv)
 hz_shader(mesh.frag            mesh.frag.spv)
+hz_shader(terrain.frag         terrain_emul.frag.spv DEFINES VERTEX_EMULATION=1)
 hz_shader(mesh.frag            mesh_emul.frag.spv DEFINES VERTEX_EMULATION=1)
-hz_shader(terrain.frag         terrain_bary.frag.spv DEFINES VERTEX_EMULATION=1 BARY_EMULATION=1)
-hz_shader(mesh.frag            mesh_bary.frag.spv DEFINES VERTEX_EMULATION=1 BARY_EMULATION=1)
 hz_shader(mesh.frag            mesh_edge.frag.spv DEFINES FOLIAGE_EDGE=1)
 # Variantes sin 'discard' (early-Z): terreno que no esta en fundido de LOD y mallas sin tarjetas
 hz_shader(terrain.frag         terrain_solid.frag.spv DEFINES TERRAIN_SOLID=1)
 hz_shader(terrain.frag         terrain_emul_solid.frag.spv DEFINES VERTEX_EMULATION=1 TERRAIN_SOLID=1)
-hz_shader(terrain.frag         terrain_bary_solid.frag.spv DEFINES VERTEX_EMULATION=1 BARY_EMULATION=1 TERRAIN_SOLID=1)
 # Terreno lejano (nodos enteros donde las texturas ya valen su media): sin muestreo, menos registros
 hz_shader(terrain.frag         terrain_far.frag.spv DEFINES TERRAIN_SOLID=1 TERRAIN_FAR=1)
 hz_shader(terrain.frag         terrain_emul_far.frag.spv DEFINES VERTEX_EMULATION=1 TERRAIN_SOLID=1 TERRAIN_FAR=1)
-hz_shader(terrain.frag         terrain_bary_far.frag.spv DEFINES VERTEX_EMULATION=1 BARY_EMULATION=1 TERRAIN_SOLID=1 TERRAIN_FAR=1)
 hz_shader(mesh.frag            mesh_solid.frag.spv DEFINES MESH_SOLID=1)
 hz_shader(mesh.frag            mesh_emul_solid.frag.spv DEFINES VERTEX_EMULATION=1 MESH_SOLID=1)
-hz_shader(mesh.frag            mesh_bary_solid.frag.spv DEFINES VERTEX_EMULATION=1 BARY_EMULATION=1 MESH_SOLID=1)
 hz_shader(mesh.frag            mesh_emul_edge.frag.spv DEFINES VERTEX_EMULATION=1 FOLIAGE_EDGE=1)
-hz_shader(mesh.frag            mesh_bary_edge.frag.spv DEFINES VERTEX_EMULATION=1 BARY_EMULATION=1 FOLIAGE_EDGE=1)
 hz_shader(mesh.vert            mesh_shadow.vert.spv DEFINES SHADOW_PASS=1)
 hz_shader(mesh_shadow.frag     mesh_shadow.frag.spv)
-hz_shader(vertex_emul.geom     vertex_emul.geom.spv)
 hz_shader(water.vert           water.vert.spv)
 hz_shader(water.frag           water.frag.spv)
 hz_shader(clouds.vert          clouds.vert.spv)
