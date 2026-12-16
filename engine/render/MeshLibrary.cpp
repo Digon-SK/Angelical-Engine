@@ -1,9 +1,52 @@
 #include "MeshLibrary.h"
 #include "rhi/Device.h"
+#include "core/Log.h"
+#include <meshoptimizer.h>
 
 namespace hz {
 
-void MeshLibrary::addInternal(const std::vector<MeshVertex>& v, const std::vector<u32>& idx, const std::string& name) {
+// Al registrar una malla, meshoptimizer ordena sus datos para la GPU:
+//  1) une los vertices repetidos (mismos bytes) y quita los que ningun indice usa;
+//  2) triangulos macizos primero y tarjetas de follaje al final: la pasada de bordes suaves dibuja
+//     solo el tramo de tarjetas. Las tarjetas conservan su orden (esa pasada mezcla con alfa, el
+//     orden se ve); los macizos se reordenan para la cache de vertices y para menos overdraw;
+//  3) los vertices quedan en el orden en que los leen los indices (fetch secuencial).
+void MeshLibrary::addInternal(const std::vector<MeshVertex>& vIn, const std::vector<u32>& idxIn, const std::string& name) {
+    // triangulos completos con indices validos (lo demas seria un error de la malla)
+    std::vector<u32> tris;
+    tris.reserve(idxIn.size());
+    for (size_t t = 0; t + 2 < idxIn.size(); t += 3)
+        if (idxIn[t] < vIn.size() && idxIn[t + 1] < vIn.size() && idxIn[t + 2] < vIn.size())
+            tris.insert(tris.end(), idxIn.begin() + std::ptrdiff_t(t), idxIn.begin() + std::ptrdiff_t(t + 3));
+    if (tris.size() != idxIn.size()) HZ_WARN("Malla '%s': %zu indices invalidos descartados", name.c_str(), idxIn.size() - tris.size());
+
+    std::vector<u32> remap(vIn.size());
+    const size_t uniqueCount =
+        tris.empty() ? 0 : meshopt_generateVertexRemap(remap.data(), tris.data(), tris.size(), vIn.data(), vIn.size(), sizeof(MeshVertex));
+    std::vector<MeshVertex> v(uniqueCount);
+    if (uniqueCount) {
+        meshopt_remapVertexBuffer(v.data(), vIn.data(), vIn.size(), sizeof(MeshVertex), remap.data());
+        meshopt_remapIndexBuffer(tris.data(), tris.data(), tris.size(), remap.data());
+    }
+
+    std::vector<u32> idx, cards;
+    idx.reserve(tris.size());
+    for (size_t t = 0; t < tris.size(); t += 3) {
+        const bool card = ((v[tris[t]].surface >> 24) & 1u) != 0u;
+        (card ? cards : idx).insert((card ? cards : idx).end(), tris.begin() + std::ptrdiff_t(t), tris.begin() + std::ptrdiff_t(t + 3));
+    }
+    if (!idx.empty()) {
+        std::vector<u32> cached(idx.size());
+        meshopt_optimizeVertexCache(cached.data(), idx.data(), idx.size(), v.size());
+        meshopt_optimizeOverdraw(idx.data(), cached.data(), idx.size(), &v[0].position.x, v.size(), sizeof(MeshVertex), 1.05f);
+    }
+    idx.insert(idx.end(), cards.begin(), cards.end());
+    if (!idx.empty()) {
+        std::vector<MeshVertex> fetched(v.size());
+        fetched.resize(meshopt_optimizeVertexFetch(fetched.data(), idx.data(), idx.size(), v.data(), v.size(), sizeof(MeshVertex)));
+        v.swap(fetched);
+    }
+
     MeshRange r;
     r.firstIndex = u32(m_cpuIndices.size());
     r.indexCount = u32(idx.size());
@@ -14,22 +57,11 @@ void MeshLibrary::addInternal(const std::vector<MeshVertex>& v, const std::vecto
         r.boundsMin = glm::min(r.boundsMin, mv.position);
         r.boundsMax = glm::max(r.boundsMax, mv.position);
     }
-    // triangulos macizos primero y tarjetas de follaje al final (orden estable): la pasada de bordes
-    // suaves dibuja solo el tramo de tarjetas
-    const size_t base = m_cpuIndices.size();
-    u32 cards = 0;
-    for (int pass = 0; pass < 2; ++pass)
-        for (size_t t = 0; t + 2 < idx.size(); t += 3) {
-            const bool card = idx[t] < v.size() && ((v[idx[t]].surface >> 24) & 1u) != 0u;
-            if (card != (pass == 1)) continue;
-            m_cpuIndices.insert(m_cpuIndices.end(), idx.begin() + std::ptrdiff_t(t), idx.begin() + std::ptrdiff_t(t + 3));
-            if (card) cards += 3;
-        }
-    m_cpuIndices.resize(base + idx.size(), 0u);  // indices sueltos (no multiplos de 3): nunca deberia pasar
-    r.cardIndexCount = cards;
-    r.cardFirstIndex = r.firstIndex + r.indexCount - cards;
+    r.cardIndexCount = u32(cards.size());
+    r.cardFirstIndex = r.firstIndex + r.indexCount - r.cardIndexCount;
     m_ranges.push_back(r);
     m_names.push_back(name);
+    m_cpuIndices.insert(m_cpuIndices.end(), idx.begin(), idx.end());
     m_cpuVertices.insert(m_cpuVertices.end(), v.begin(), v.end());
 }
 

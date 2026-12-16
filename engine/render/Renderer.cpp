@@ -5,6 +5,7 @@
 #include <cstdio>
 #include "core/JobSystem.h"
 #include "core/Log.h"
+#include "render/TextureFile.h"
 #include "core/Timer.h"
 #include "platform/Window.h"
 #include <algorithm>
@@ -182,36 +183,6 @@ void Renderer::createWorldMapTextures(const WorldMap* map) {
     }
 }
 
-// Texturas de superficie: array sRGB con mipmaps (assets/textures/surfaces.hztex, generado por
-// tools/bake_textures.py). "HZTEX001": u32 size, capas, mips y RGBA8; "HZTEX002": ademas u32 formato
-// (3 = BC3/DXT5, bloques de 4x4 en 16 bytes). Despues, por cada mip, los datos de todas las capas.
-namespace {
-size_t bc3MipBytes(u32 s) { const size_t b = std::max(1u, (s + 3) / 4); return b * b * 16; }
-}  // namespace
-
-// Lee un archivo HZTEX001/002 entero (datos de todos los mips). false si no existe o no es valido.
-static bool readHztex(const std::string& path, std::vector<u8>& blob, u32& size, u32& layers, u32& mips, bool& bc3) {
-    std::ifstream f(path, std::ios::binary);
-    char magic[8]{};
-    u32 hdr[4]{};
-    if (!(f && f.read(magic, 8) && f.read(reinterpret_cast<char*>(hdr), 12))) return false;
-    const bool v1 = std::memcmp(magic, "HZTEX001", 8) == 0, v2 = std::memcmp(magic, "HZTEX002", 8) == 0;
-    if (v2) f.read(reinterpret_cast<char*>(&hdr[3]), 4);
-    if (!(v1 || (v2 && hdr[3] == 3)) || !f) return false;
-    size_t bytes = 0;
-    for (u32 m = 0; m < hdr[2]; ++m) {
-        const u32 s = std::max(1u, hdr[0] >> m);
-        bytes += (v2 ? bc3MipBytes(s) : size_t(s) * s * 4) * hdr[1];
-    }
-    blob.resize(bytes);
-    if (!f.read(reinterpret_cast<char*>(blob.data()), std::streamsize(bytes))) {
-        blob.clear();
-        return false;
-    }
-    size = hdr[0], layers = hdr[1], mips = hdr[2], bc3 = v2;
-    return true;
-}
-
 // Carpeta de recursos locales que no se distribuyen (placeholders de prueba): HZ_PRIVADO o
 // ../../privado desde la carpeta del ejecutable (build*/bin)
 std::string Renderer::privateDir() {
@@ -219,87 +190,87 @@ std::string Renderer::privateDir() {
     return "../../privado";
 }
 
-// Carga un array de texturas HZTEX001/002. Sin archivo: array de 2 capas de 1x1 blancas (vista
-// 2D_ARRAY valida); 'layers' = 1 en ese caso. Si existe 'extraPath' con el mismo tamano, mips y
-// formato, sus capas se anaden al final ('baseLayers' = capas del archivo principal).
-static Image loadTextureArray(Device& device, const std::string& path, const char* debugName, u32& layersOut, bool warnMissing,
-                              const std::string& extraPath = {}, u32* baseLayers = nullptr) {
+// Sube una textura leida de un KTX2 a una imagen nueva (todas las capas y mips)
+static Image uploadTextureFile(Device& device, const TextureFile& t, bool arrayView, VkPipelineStageFlags dstStages, const char* debugName) {
     const VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    std::vector<u8> blob;
-    u32 size = 1, layers = 1, mips = 1;
-    bool bc3 = false;
-    if (readHztex(path, blob, size, layers, mips, bc3)) {
-        if (baseLayers) *baseLayers = layers;
-        std::vector<u8> ex;
-        u32 es = 0, el = 0, em = 0;
-        bool eb = false;
-        if (!extraPath.empty() && readHztex(extraPath, ex, es, el, em, eb)) {
-            if (es == size && em == mips && eb == bc3) {
-                std::vector<u8> merged;
-                merged.reserve(blob.size() + ex.size());
-                size_t a = 0, b = 0;
-                for (u32 m = 0; m < mips; ++m) {  // por mip: las capas del principal y luego las extra
-                    const u32 s = std::max(1u, size >> m);
-                    const size_t per = bc3 ? bc3MipBytes(s) : size_t(s) * s * 4;
-                    merged.insert(merged.end(), blob.begin() + std::ptrdiff_t(a), blob.begin() + std::ptrdiff_t(a + per * layers));
-                    merged.insert(merged.end(), ex.begin() + std::ptrdiff_t(b), ex.begin() + std::ptrdiff_t(b + per * el));
-                    a += per * layers;
-                    b += per * el;
-                }
-                blob.swap(merged);
-                layers += el;
-                HZ_INFO("%s: %u capas extra (%s)", debugName, el, extraPath.c_str());
-            } else {
-                HZ_WARN("%s: %s no coincide en tamano/mips/formato; se ignora", debugName, extraPath.c_str());
-            }
-        }
-    }
-    if (blob.empty()) {
-        if (warnMissing) HZ_WARN("Sin texturas (%s)", path.c_str());
-        blob = {255, 255, 255, 255, 255, 255, 255, 255};
-        layers = 2;
-    }
-    Image img = createImage(device, {bc3 ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_R8G8B8A8_SRGB, size, size, layers, mips, usage, true}, debugName);
-    Buffer staging = createBuffer(device, blob.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, MemoryUsage::CpuToGpu, "TexStaging");
-    std::memcpy(staging.mapped, blob.data(), blob.size());
+    Image img = createImage(device, {t.format, t.width, t.height, t.layers, t.mips, usage, arrayView}, debugName);
+    Buffer staging = createBuffer(device, t.data.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, MemoryUsage::CpuToGpu, "TexStaging");
+    std::memcpy(staging.mapped, t.data.data(), t.data.size());
     device.immediateSubmit([&](VkCommandBuffer cmd) {
         imageBarrier(cmd, img.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
-                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, mips, layers);
+                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, t.mips, t.layers);
         std::vector<VkBufferImageCopy> regions;
-        VkDeviceSize offset = 0;
-        for (u32 m = 0; m < mips; ++m) {
-            const u32 s = std::max(1u, size >> m);
+        for (u32 m = 0; m < t.mips; ++m) {
             VkBufferImageCopy r{};
-            r.bufferOffset = offset;
-            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, layers};
-            r.imageExtent = {s, s, 1};
+            r.bufferOffset = t.mipOffset[m];
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, t.layers};
+            r.imageExtent = {std::max(1u, t.width >> m), std::max(1u, t.height >> m), 1};
             regions.push_back(r);
-            offset += VkDeviceSize(bc3 ? bc3MipBytes(s) : size_t(s) * s * 4) * layers;
         }
         vkCmdCopyBufferToImage(cmd, staging.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, u32(regions.size()), regions.data());
         imageBarrier(cmd, img.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, mips, layers);
+                     VK_PIPELINE_STAGE_TRANSFER_BIT, dstStages, t.mips, t.layers);
     });
     destroyBuffer(device, staging);
-    layersOut = blob.size() > 8 ? layers : 1;
-    if (layersOut > 1)
-        HZ_INFO("%s: %u capas de %ux%u (%u mips, %s, %.2f MB)", debugName, layers, size, size, mips, bc3 ? "BC3" : "RGBA8",
-                double(blob.size()) / (1024.0 * 1024.0));
     return img;
+}
+
+static const char* formatName(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: return "RGBA8";
+    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: case VK_FORMAT_BC1_RGBA_SRGB_BLOCK: return "BC1";
+    case VK_FORMAT_BC3_UNORM_BLOCK: case VK_FORMAT_BC3_SRGB_BLOCK: return "BC3";
+    case VK_FORMAT_BC7_UNORM_BLOCK: case VK_FORMAT_BC7_SRGB_BLOCK: return "BC7";
+    default: return "BC4/BC5";
+    }
+}
+
+// Carga un array de texturas KTX2 (assets/textures/surfaces.ktx2, tools/bake_textures.py: sRGB con
+// mipmaps). Sin archivo: array de 2 capas de 1x1 blancas (vista 2D_ARRAY valida); 'layers' = 1 en ese
+// caso. Si existe 'extraPath' con el mismo tamano, mips y formato, sus capas se anaden al final
+// ('baseLayers' = capas del archivo principal).
+static Image loadTextureArray(Device& device, const std::string& path, const char* debugName, u32& layersOut, bool warnMissing,
+                              const std::string& extraPath = {}, u32* baseLayers = nullptr) {
+    TextureFile t;
+    bool missing = false;
+    if (loadKtx2(path, t, &missing)) {
+        if (baseLayers) *baseLayers = t.layers;
+        TextureFile ex;
+        if (!extraPath.empty() && loadKtx2(extraPath, ex)) {
+            const u32 n = ex.layers;
+            if (t.appendLayers(ex)) HZ_INFO("%s: %u capas extra (%s)", debugName, n, extraPath.c_str());
+            else HZ_WARN("%s: %s no coincide en tamano/mips/formato; se ignora", debugName, extraPath.c_str());
+        }
+        layersOut = t.layers;
+        HZ_INFO("%s: %u capas de %ux%u (%u mips, %s, %.2f MB)", debugName, t.layers, t.width, t.height, t.mips, formatName(t.format),
+                double(t.data.size()) / (1024.0 * 1024.0));
+    } else {
+        if (warnMissing && missing) HZ_WARN("Sin texturas (%s)", path.c_str());
+        t = {};
+        t.format = VK_FORMAT_R8G8B8A8_SRGB;
+        t.width = t.height = 1;
+        t.layers = 2;
+        t.mips = 1;
+        t.data.assign(8, 255);
+        t.mipOffset = {0};
+        t.layerBytes = {4};
+        layersOut = 1;
+    }
+    return uploadTextureFile(device, t, true, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, debugName);
 }
 
 void Renderer::createSurfaceTextures() {
     const std::string extra = privateDir() + "/textures/";
     u32 base = 0, hiBase = 0;
     m_surfaceTex = loadTextureArray(m_device, m_settings->surfaceTextures, "SurfaceTextures", m_surfaceLayers, true,
-                                    extra + "surfaces_extra.hztex", &base);
+                                    extra + "surfaces_extra.ktx2", &base);
     if (m_surfaceLayers <= 1) HZ_WARN("Sin texturas de superficie: se usa solo color de vertice");
     m_surfaceSampler = createSampler(m_device, VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_REPEAT, m_settings->textureAnisotropy);
     // Tarjetas de alta resolucion (las ultimas capas del array principal, a mas resolucion):
-    // assets/textures/cards_hi.hztex, tools/bake_textures.py. Sin archivo, el shader usa el principal.
+    // assets/textures/cards_hi.ktx2, tools/bake_textures.py. Sin archivo, el shader usa el principal.
     u32 hiLayers = 1;
-    m_cardTex = loadTextureArray(m_device, m_settings->cardTextures, "CardTexturesHi", hiLayers, false, extra + "cards_hi_extra.hztex",
+    m_cardTex = loadTextureArray(m_device, m_settings->cardTextures, "CardTexturesHi", hiLayers, false, extra + "cards_hi_extra.ktx2",
                                  &hiBase);
     // las extra solo valen si estan en los dos arrays (cardSample: las ultimas capas del principal)
     if (m_surfaceLayers > base && hiLayers > hiBase && m_surfaceLayers - base == hiLayers - hiBase) {
@@ -347,54 +318,23 @@ void Renderer::setGroundMask(double minX, double minZ, float texel, u32 w, u32 h
         DescriptorWriter().image(12, m_groundMask.view, m_mapSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL).update(m_device, f.set);
 }
 
-// Atlas de nubes (assets/textures/clouds.hzsky, tools/bake_sky.py): 8 nubes recortadas de una foto,
-// RGBA8 lineal con mips. "HZSKY001", u32 ancho, u32 alto, u32 mips y los mips seguidos.
-// r = densidad, g = luz. Sin archivo: cielo sin nubes (todo a 0).
+// Atlas de nubes (assets/textures/clouds.ktx2, tools/bake_sky.py): 8 nubes recortadas de una foto,
+// RGBA8 lineal con mips. r = densidad, g = luz. Sin archivo: cielo sin nubes (todo a 0).
 void Renderer::createSkyTexture() {
-    const VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    std::vector<u8> blob;
-    u32 w = 1, h = 1, mips = 1;
-    {
-        std::ifstream f(m_settings->skyTexture, std::ios::binary);
-        char magic[8]{};
-        u32 hdr[3]{};
-        if (f && f.read(magic, 8) && std::memcmp(magic, "HZSKY001", 8) == 0 && f.read(reinterpret_cast<char*>(hdr), 12) && hdr[2] > 0) {
-            size_t bytes = 0;
-            for (u32 m = 0; m < hdr[2]; ++m) bytes += size_t(std::max(1u, hdr[0] >> m)) * std::max(1u, hdr[1] >> m) * 4;
-            blob.resize(bytes);
-            if (f.read(reinterpret_cast<char*>(blob.data()), std::streamsize(bytes))) w = hdr[0], h = hdr[1], mips = hdr[2];
-            else blob.clear();
-        }
-    }
-    if (blob.empty()) {
+    TextureFile t;
+    bool missing = false;
+    if (!loadKtx2(m_settings->skyTexture, t, &missing) || t.layers != 1) {
         HZ_WARN("Sin capa de nubes (%s): cielo despejado", m_settings->skyTexture.c_str());
-        blob = {0, 0, 0, 255};
+        t = {};
+        t.format = VK_FORMAT_R8G8B8A8_UNORM;
+        t.width = t.height = t.layers = t.mips = 1;
+        t.data = {0, 0, 0, 255};
+        t.mipOffset = {0};
+        t.layerBytes = {4};
     }
-    m_skyTex = createImage(m_device, {VK_FORMAT_R8G8B8A8_UNORM, w, h, 1, mips, usage}, "SkyClouds");
+    m_skyTex = uploadTextureFile(m_device, t, false, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, "SkyClouds");
     m_skySampler = createSampler(m_device, VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
-    Buffer staging = createBuffer(m_device, blob.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, MemoryUsage::CpuToGpu, "SkyStaging");
-    std::memcpy(staging.mapped, blob.data(), blob.size());
-    m_device.immediateSubmit([&](VkCommandBuffer cmd) {
-        imageBarrier(cmd, m_skyTex.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
-                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, mips, 1);
-        std::vector<VkBufferImageCopy> regions;
-        VkDeviceSize offset = 0;
-        for (u32 m = 0; m < mips; ++m) {
-            const u32 mw = std::max(1u, w >> m), mh = std::max(1u, h >> m);
-            VkBufferImageCopy r{};
-            r.bufferOffset = offset;
-            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, 1};
-            r.imageExtent = {mw, mh, 1};
-            regions.push_back(r);
-            offset += VkDeviceSize(mw) * mh * 4;
-        }
-        vkCmdCopyBufferToImage(cmd, staging.buffer, m_skyTex.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, u32(regions.size()), regions.data());
-        imageBarrier(cmd, m_skyTex.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                     VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, mips, 1);
-    });
-    destroyBuffer(m_device, staging);
-    HZ_INFO("Capa de nubes: %ux%u (%u mips)", w, h, mips);
+    HZ_INFO("Capa de nubes: %ux%u (%u mips)", t.width, t.height, t.mips);
 }
 
 void Renderer::savePipelineCache() {
