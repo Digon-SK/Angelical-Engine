@@ -25,7 +25,7 @@ public:
     bool blocked = false;
     bool rawDown(int key) const { return key >= 0 && key < kMaxKeys && m_keys[key]; }
     bool rawPressed(int key) const { return key >= 0 && key < kMaxKeys && m_keys[key] && !m_prevKeys[key]; }
-    // Posicion del cursor en coordenadas de la ventana (origen arriba-izquierda)
+    // Posicion del cursor en pixeles de la ventana (origen arriba-izquierda)
     glm::vec2 mousePos() const { return m_cursor; }
     float scrollDelta() const { return blocked ? 0.0f : m_scroll; }
 

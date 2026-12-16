@@ -1,6 +1,8 @@
 #include "Input.h"
 #include "Window.h"
 #include <SDL3/SDL_events.h>
+#include <SDL3/SDL_mouse.h>
+#include <SDL3/SDL_video.h>
 #include <cstring>
 
 namespace hz {
@@ -103,11 +105,19 @@ void Input::handleEvent(const SDL_Event& e) {
         if (b >= 0 && b < 8) m_mouse[b] = e.button.down;
         break;
     }
-    case SDL_EVENT_MOUSE_MOTION:
-        // xrel/yrel: movimiento relativo (crudo en modo relativo, con el cursor capturado)
-        m_mouseDelta += glm::vec2(e.motion.xrel, e.motion.yrel);
-        m_cursor = glm::vec2(e.motion.x, e.motion.y);
+    case SDL_EVENT_MOUSE_MOTION: {
+        // SDL da el cursor en coordenadas de ventana; el motor (UI, mapa) trabaja en pixeles como con
+        // GLFW: se escalan por la densidad de pixeles (1 salvo con escalado de pantalla en algunos SO).
+        // En modo relativo (cursor capturado) xrel/yrel es movimiento crudo del raton: no se escala,
+        // para no cambiar la sensibilidad de la camara.
+        SDL_Window* w = SDL_GetWindowFromID(e.motion.windowID);
+        const float density = w ? SDL_GetWindowPixelDensity(w) : 1.0f;
+        const float scale = density > 0.0f ? density : 1.0f;
+        const bool relative = w && SDL_GetWindowRelativeMouseMode(w);
+        m_mouseDelta += glm::vec2(e.motion.xrel, e.motion.yrel) * (relative ? 1.0f : scale);
+        m_cursor = glm::vec2(e.motion.x, e.motion.y) * scale;
         break;
+    }
     case SDL_EVENT_MOUSE_WHEEL:
         m_scroll += e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
         break;
