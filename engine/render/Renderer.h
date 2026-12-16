@@ -18,7 +18,7 @@
 namespace hz {
 class Window;
 
-// Debe coincidir con FrameUBO en shaders/common.glsl (std140)
+// Debe coincidir con FrameUBO en shaders/common.slang (std140)
 struct FrameUniforms {
     mat4 viewProj, view, proj, invViewProj;
     mat4 shadowMatrix[4];
@@ -89,7 +89,7 @@ public:
     void drawCapsule(const dvec3& a, const dvec3& b, float radius, const vec4& albedoRoughness, const vec3& emissive = vec3(0));
     // Malla con skinning (personajes: una sola malla deformada por sus huesos). 'bones' lleva cada hueso de
     // la pose de enlace al mundo, con la traslacion relativa a 'origin' (se copian). Cada vertice lleva en su
-    // UV dos huesos y el peso del segundo (packSkin). Se ilumina con la luz de personaje (shading.glsl).
+    // UV dos huesos y el peso del segundo (packSkin). Se ilumina con la luz de personaje (shading.slang).
     void drawSkinned(MeshId mesh, const dvec3& origin, const mat4* bones, u32 boneCount, const vec4& albedoRoughness,
                      const vec3& emissive = vec3(0));
     static constexpr u32 kMaxSkinBones = 64;
@@ -148,6 +148,8 @@ public:
     Device& device() { return m_device; }
     TerrainSystem& terrain() { return m_terrain; }
     const RenderStats& stats() const { return m_stats; }
+    // HZ_SCREENSHOT=<ruta.ppm> (+ HZ_SCREENSHOT_FRAME, por defecto 300): captura ese frame y lo indica
+    bool screenshotDone() const { return m_screenshotDone; }
     const DeviceCaps& caps() const { return m_device.caps(); }
     VkExtent2D outputExtent() const { return m_swapchain.extent(); }
 
@@ -165,6 +167,8 @@ private:
     // Perfil de GPU: marcas de tiempo por pasada, medias al log cada 2 s
     static constexpr u32 kGpuMarks = 10;
     bool m_gpuProf = false;
+    bool m_screenshotDone = false;
+    void captureSwapchain(u32 imageIndex, const char* path);
     float m_timestampPeriod = 1.0f;
     double m_gpuAccum[kGpuMarks] = {};
     double m_cpuAccum[8] = {};
@@ -288,7 +292,7 @@ private:
     VkPipeline m_meshEdgePipe = VK_NULL_HANDLE, m_meshEmulEdgePipe = VK_NULL_HANDLE;  // bordes suaves del follaje
     VkPipeline m_skyPipe = VK_NULL_HANDLE, m_waterPipe = VK_NULL_HANDLE;
     VkPipeline m_cloudPipe = VK_NULL_HANDLE;
-    static constexpr u32 kCloudCount = 46;  // nubes en la capa que rodea a la camara (shaders/clouds.vert)
+    static constexpr u32 kCloudCount = 46;  // nubes en la capa que rodea a la camara (shaders/clouds.slang)
     // nubes "volumetricas" (render/VolumetricClouds.h): van al final del bufer de instancias
     static constexpr u32 kVolCloudMax = 720;
     VkPipeline m_volCloudPipe = VK_NULL_HANDLE;

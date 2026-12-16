@@ -8,7 +8,7 @@ namespace hz {
 
 struct PostUBO {
     vec4 p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, screen;
-    mat4 reproject;  // trails.frag
+    mat4 reproject;  // trailsMain (shaders/post.slang)
 };
 constexpr VkFormat kHistoryFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 
@@ -306,9 +306,9 @@ void PostProcess::record(VkCommandBuffer cmd, u32 frameIndex, const PostSettings
     const float dt = m_lastTime < 0.0f ? 1.0f / 60.0f : std::clamp(fp.time - m_lastTime, 0.0f, 0.25f);
     m_lastTime = fp.time;
     if (s.trails) {
-        // 1) historia = media exponencial de la imagen en el tiempo (trails.frag), reproyectada con
+        // 1) historia = media exponencial de la imagen en el tiempo (trailsMain, shaders/post.slang), reproyectada con
         //    la camara; 2) la estela (diferencia entre historia e imagen) se tinta y se suma
-        //    (trails_comp.frag). El tinte va fuera de la realimentacion: una imagen quieta queda igual
+        //    (trailsCompositeMain). El tinte va fuera de la realimentacion: una imagen quieta queda igual
         //    a cualquier FPS.
         const u32 cur = m_historyCur;
         const bool valid = m_historyValid && fp.reprojectValid;

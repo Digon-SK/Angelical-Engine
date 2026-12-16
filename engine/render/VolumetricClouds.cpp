@@ -3,7 +3,7 @@
 namespace hz {
 
 namespace {
-// mismo viento que la capa alta de nubes (shaders/clouds.vert)
+// mismo viento que la capa alta de nubes (shaders/clouds.slang)
 const dvec3 kWindDir = glm::normalize(dvec3(0.94, 0.0, 0.34));
 constexpr float kFadeSeconds = 1.3f;     // subir o bajar de la altura minima: fundido
 constexpr float kFadeBand = 100.0f;      // m antes de maxDistance en los que se funden

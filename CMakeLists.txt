@@ -86,11 +86,11 @@ if(NOT DEFINED ENV{VULKAN_SDK})
     message(FATAL_ERROR "Se requiere el Vulkan SDK (https://vulkan.lunarg.com/sdk/home) con la variable "
                         "de entorno VULKAN_SDK definida.")
 endif()
-find_program(HZ_GLSLANG_CMD glslangValidator
+find_program(HZ_SLANGC_CMD slangc
     HINTS $ENV{VULKAN_SDK}/Bin $ENV{VULKAN_SDK}/bin
     NO_DEFAULT_PATH
     REQUIRED)
-message(STATUS "Vulkan SDK: $ENV{VULKAN_SDK} (glslangValidator: ${HZ_GLSLANG_CMD})")
+message(STATUS "Vulkan SDK: $ENV{VULKAN_SDK} (slangc: ${HZ_SLANGC_CMD})")
 
 add_subdirectory(engine)
 add_subdirectory(shaders)

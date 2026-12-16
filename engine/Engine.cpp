@@ -174,6 +174,7 @@ int Engine::run(Application& app, int argc, char** argv) {
         m_prof[4] += lap();
 
         const bool rendered = renderer.render(camera, dayNight.state(), m_time);
+        if (renderer.screenshotDone()) window.requestClose();  // HZ_SCREENSHOT: captura y sale
         m_prof[5] += lap();
         if (!rendered) {
             std::this_thread::sleep_for(std::chrono::milliseconds(30));  // minimizada

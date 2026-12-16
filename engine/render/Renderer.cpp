@@ -311,7 +311,7 @@ void Renderer::createSurfaceTextures() {
                                "GroundMask");
     const u32 zero = 0;
     uploadTexture(m_device, m_groundMask, &zero, 4);
-    // Ruido de valor precalculado (common.glsl, tnoise2/vnoise3): rejilla de 256x256 valores al azar
+    // Ruido de valor precalculado (common.slang, tnoise2/vnoise3): rejilla de 256x256 valores al azar
     // en r y, en g, la misma rejilla desplazada (37, 17) = la "capa z + 1" del ruido 3D. Un
     // textureGather lee las 4 esquinas de una celda de una vez: el ruido sale con la misma
     // interpolacion que el calculado (smoothstep), pero con 1 lectura en vez de 4-8 hashes.
@@ -1041,7 +1041,7 @@ void Renderer::updateFrameData(FrameData& f, const Camera& camIn, const SkyState
         m_batches.back().count += b.count;
     }
     // Huesos de las mallas con skinning: instancias tras las demas; la instancia de la malla marca en
-    // model[0].w (0 en una matriz afin) el indice de su primer hueso + 1 (mesh.vert)
+    // model[0].w (0 en una matriz afin) el indice de su primer hueso + 1 (shaders/mesh.slang)
     for (u32 i = 0; i < queuedCount; ++i) {
         const QueuedMesh& q = m_queued[i];
         if (q.skinFirst < 0) continue;
@@ -1350,7 +1350,7 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
             vkCmdDraw(cmd, rings * segs * 6, 1, 0, 0);
             drawCalls++;
             // rios: rejilla de 128 x 128 celdas de 25 m centrada en la camara (RIVER_WINDOW_HALF en
-            // common.glsl); cada vertice toma el nivel del rio del mapa. Solo si hay un cauce cerca.
+            // common.slang); cada vertice toma el nivel del rio del mapa. Solo si hay un cauce cerca.
             if (const RiverNet* rn = m_terrain.generator().rivers()) {
                 const vec2 camXZ(float(camera.position.x), float(camera.position.z));
                 if (rn->anyWithin(camXZ, 1700.0f)) {
@@ -1441,6 +1441,14 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
     si.pSignalSemaphores = &signal;
     VK_CHECK(vkQueueSubmit(m_device.graphicsQueue(), 1, &si, f.fence));
     m_cpuAccum[6] += cpuLap();
+    {
+        static const char* shotPath = std::getenv("HZ_SCREENSHOT");
+        static const u64 shotFrame = std::getenv("HZ_SCREENSHOT_FRAME") ? u64(std::atoll(std::getenv("HZ_SCREENSHOT_FRAME"))) : 300;
+        if (shotPath && *shotPath && !m_screenshotDone && m_frameNumber >= shotFrame) {
+            VK_CHECK(vkWaitForFences(m_device.handle(), 1, &f.fence, VK_TRUE, UINT64_MAX));
+            captureSwapchain(imageIndex, shotPath);
+        }
+    }
     if (!m_swapchain.present(signal, imageIndex)) m_swapchainDirty = true;
     m_cpuAccum[7] += cpuLap();
 
@@ -1509,5 +1517,48 @@ void Renderer::shutdown() {
     m_passes.destroy();
     m_swapchain.destroy();
     m_device.shutdown();
+}
+} // namespace hz
+
+namespace hz {
+// Captura de la imagen de la swapchain (ya terminada, en PRESENT_SRC) a un PPM binario (P6)
+void Renderer::captureSwapchain(u32 imageIndex, const char* path) {
+    const VkExtent2D ext = m_swapchain.extent();
+    const VkDeviceSize bytes = VkDeviceSize(ext.width) * ext.height * 4;
+    Buffer rb = createBuffer(m_device, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryUsage::GpuToCpu, "Screenshot");
+    const VkImage img = m_swapchain.image(imageIndex);
+    m_device.immediateSubmit([&](VkCommandBuffer c) {
+        imageBarrier(c, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0,
+                     VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkBufferImageCopy r{};
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.imageExtent = {ext.width, ext.height, 1};
+        vkCmdCopyImageToBuffer(c, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, 1, &r);
+        imageBarrier(c, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                     VK_ACCESS_TRANSFER_READ_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    });
+    vmaInvalidateAllocation(m_device.allocator(), rb.allocation, 0, VK_WHOLE_SIZE);
+    const u8* px = static_cast<const u8*>(rb.mapped);
+    const VkFormat fmt = m_swapchain.format();
+    const bool bgra = fmt == VK_FORMAT_B8G8R8A8_SRGB || fmt == VK_FORMAT_B8G8R8A8_UNORM;
+    if (FILE* out = std::fopen(path, "wb")) {
+        std::fprintf(out, "P6\n%u %u\n255\n", ext.width, ext.height);
+        std::vector<u8> row(size_t(ext.width) * 3);
+        for (u32 y = 0; y < ext.height; ++y) {
+            for (u32 x = 0; x < ext.width; ++x) {
+                const u8* p = px + (size_t(y) * ext.width + x) * 4;
+                row[x * 3 + 0] = bgra ? p[2] : p[0];
+                row[x * 3 + 1] = p[1];
+                row[x * 3 + 2] = bgra ? p[0] : p[2];
+            }
+            std::fwrite(row.data(), 1, row.size(), out);
+        }
+        std::fclose(out);
+        HZ_INFO("Captura: %s (%ux%u, frame %llu)", path, ext.width, ext.height, (unsigned long long)m_frameNumber);
+    } else {
+        HZ_ERROR("No se pudo escribir la captura %s", path);
+    }
+    destroyBuffer(m_device, rb);
+    m_screenshotDone = true;
 }
 } // namespace hz
