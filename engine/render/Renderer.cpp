@@ -311,7 +311,7 @@ void Renderer::createSurfaceTextures() {
                                "GroundMask");
     const u32 zero = 0;
     uploadTexture(m_device, m_groundMask, &zero, 4);
-    // Ruido de valor precalculado (common.glsl, tnoise2/vnoise3): rejilla de 256x256 valores al azar
+    // Ruido de valor precalculado (common.slang, tnoise2/vnoise3): rejilla de 256x256 valores al azar
     // en r y, en g, la misma rejilla desplazada (37, 17) = la "capa z + 1" del ruido 3D. Un
     // textureGather lee las 4 esquinas de una celda de una vez: el ruido sale con la misma
     // interpolacion que el calculado (smoothstep), pero con 1 lectura en vez de 4-8 hashes.
@@ -1041,7 +1041,7 @@ void Renderer::updateFrameData(FrameData& f, const Camera& camIn, const SkyState
         m_batches.back().count += b.count;
     }
     // Huesos de las mallas con skinning: instancias tras las demas; la instancia de la malla marca en
-    // model[0].w (0 en una matriz afin) el indice de su primer hueso + 1 (mesh.vert)
+    // model[0].w (0 en una matriz afin) el indice de su primer hueso + 1 (shaders/mesh.slang)
     for (u32 i = 0; i < queuedCount; ++i) {
         const QueuedMesh& q = m_queued[i];
         if (q.skinFirst < 0) continue;
@@ -1350,7 +1350,7 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
             vkCmdDraw(cmd, rings * segs * 6, 1, 0, 0);
             drawCalls++;
             // rios: rejilla de 128 x 128 celdas de 25 m centrada en la camara (RIVER_WINDOW_HALF en
-            // common.glsl); cada vertice toma el nivel del rio del mapa. Solo si hay un cauce cerca.
+            // common.slang); cada vertice toma el nivel del rio del mapa. Solo si hay un cauce cerca.
             if (const RiverNet* rn = m_terrain.generator().rivers()) {
                 const vec2 camXZ(float(camera.position.x), float(camera.position.z));
                 if (rn->anyWithin(camXZ, 1700.0f)) {

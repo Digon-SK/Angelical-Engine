@@ -9,7 +9,8 @@ sin caminos alternativos, y escala hasta hardware actual a cientos de FPS. Repos
 ## Contenido
 - `engine/`: la biblioteca `hz_engine` (núcleo, plataforma, RHI de Vulkan, render, mundo, animación,
   física y menú de depuración).
-- `shaders/`: GLSL que se compila a SPIR-V en cada build (`bin/shaders/*.spv`).
+- `shaders/`: shaders en [Slang](https://shader-slang.org) que `slangc` compila a SPIR-V en cada build
+  (`bin/shaders/*.spv`).
 - `CMakeLists.txt`: descarga las dependencias (Vulkan-Headers, volk, VMA, SDL3, glm y Box3D), usa el
   compilador de shaders del Vulkan SDK y crea `hz_engine` y `hz_shaders`.
 
@@ -54,7 +55,7 @@ engine/
              CharacterController (controlador cinemático)
 game/          Proyecto Samurái: SamuraiGame (mundo, HUD), Samurai (combate), RoninAI,
                ThirdPersonCamera (estilo SA), JapanAssets (mallas y vegetación del Japón feudal)
-shaders/       GLSL → SPIR-V en tiempo de compilación
+shaders/       Slang → SPIR-V (slangc del Vulkan SDK) en tiempo de compilación
 ```
 
 ### Multinúcleo
@@ -169,7 +170,7 @@ La resolución interna por defecto es el 100 % de la ventana (`render_scale`). L
   - **Fundido con tramado entre niveles:** lo que entra aparece y lo que sale se sigue dibujando
     durante `render.terrain_lod_fade` s (0,6; 0 = corte seco). Al dividir un nodo, el padre (sale)
     y los hijos (entran) empiezan a la vez y se reparten los píxeles con un patrón de Bayer 4×4
-    complementario (*screen-door*, `lodDither` en `shaders/terrain.frag`). No deja huecos ni
+    complementario (*screen-door*, `lodDither` en `shaders/terrain.slang`). No deja huecos ni
     dibuja dos veces el mismo píxel. Si un nodo da la vuelta a mitad, el fundido sigue desde
     donde iba.
   - Con triángulos grandes, la luz por vértice marca las caras del relieve, como en la época.
@@ -258,7 +259,7 @@ Colossus, GTA San Andreas, Red Dead Redemption). Se toman solo principios técni
     - arena volcánica negra con escoria (`VOLCANICASH`).
 
     Las variantes pradera con calvas (`GRASS3`) y suelo pedregoso (`DIRT2`) tienen ahora receta
-    propia. En `shaders/terrain.frag` el suelo toma el 70 % del tono de la paleta de la textura;
+    propia. En `shaders/terrain.slang` el suelo toma el 70 % del tono de la paleta de la textura;
     el mapa de biomas fija el brillo a gran escala y aporta un 30 % del matiz.
 
   Los detalles (briznas, guijarros, grietas, juntas) se dibujan grandes y con contraste, para que se
@@ -290,7 +291,7 @@ Colossus, GTA San Andreas, Red Dead Redemption). Se toman solo principios técni
     con UV. Hierba, susuki, carrizo, sasa y bambú: tarjetas cruzadas. SLOD: 3 tarjetas cruzadas con
     la silueta, de 12 triángulos.
   - Las tarjetas son de doble cara, llevan UV propia (`MeshVertex::uv`) y el bit 24 de `surface`. La
-    sombra también hace alpha test (`mesh_shadow.frag`), así las copas proyectan manchas de hojas.
+    sombra también hace alpha test (`fragmentMain` de `mesh.slang` con `SHADOW_PASS`), así las copas proyectan manchas de hojas.
   - **Bordes graduales, como la vegetación de Vice City y San Andreas** (`render.foliage_soft_edge`;
     0 vuelve al recorte duro):
     - En el horneado (`feather_card` en `tools/bake_textures.py`), cada tarjeta recibe alrededor
@@ -299,11 +300,11 @@ Colossus, GTA San Andreas, Red Dead Redemption). Se toman solo principios técni
     - El color de la hoja se extiende a esa franja (convolución normalizada), así el borde no se
       oscurece con el fondo de la textura.
     - En el juego, todo lo que pasaba el recorte duro (alfa ≥ 0,5) sigue opaco: no se pierde ningún
-      píxel. La franja se mezcla **hacia fuera** con semitransparencia (`mesh.frag`).
+      píxel. La franja se mezcla **hacia fuera** con semitransparencia (`mesh.slang`).
     - De lejos, donde la franja ocupa menos de `foliage_soft_edge` píxeles internos (2 por defecto),
       se ensancha hasta ese mínimo.
     - La pasada opaca dibuja solo el núcleo y escribe profundidad.
-    - Al final de la escena, después del cielo y el agua, una segunda pasada (`mesh_edge.frag`)
+    - Al final de la escena, después del cielo y el agua, una segunda pasada (`mesh.slang` con `FOLIAGE_EDGE`)
       mezcla la franja sin escribir profundidad.
     - Esa pasada solo dibuja los triángulos de tarjeta: la librería los guarda al final de cada malla
       (`MeshRange::cardFirstIndex/cardIndexCount`).
@@ -344,7 +345,7 @@ principios de estilo, ningún personaje ni diseño concreto.
   - Las mangas y los faldones son huesos de tela: péndulos amortiguados que se quedan atrás al
     correr y caen al levantar los brazos.
   - Los ronin usan la misma malla teñida con sus colores, con waraji y coleta o sombrero.
-- **Luz de personaje al estilo de ICO** (`characterLight` en `shading.glsl`, jugador y ronin): sol
+- **Luz de personaje al estilo de ICO** (`characterLight` en `shading.slang`, jugador y ronin): sol
   envolvente sin terminador duro, sombras que no los apagan, relleno del cielo sin su tinte azul,
   halo de silueta más fuerte a contraluz y color algo lavado.
 - Contornos de tinta, grano de papel y FXAA. Los estilos PS2 siguen disponibles con F1.
@@ -390,7 +391,7 @@ principios de estilo, ningún personaje ni diseño concreto.
   sombras que siguen los triángulos. Aquí cada vértice lleva su prelight y se interpola como
   Gouraud, en lugar de evaluar la sombra por píxel:
   - **Sol** (`prelit.x`): el vertex shader lee el mapa de altura iluminada (`prelightSun` en
-    `shaders/common.glsl`) en la posición del vértice. Una sombra que cae a mitad de un triángulo
+    `shaders/common.slang`) en la posición del vértice. Una sombra que cae a mitad de un triángulo
     se reparte entre sus vértices y deja bordes en diagonal, como en PS2.
   - **Oclusión** (`prelit.y`), de tres fuentes que se combinan:
     - Terreno: al generar cada nodo, horizonte en 8 direcciones (a 1 y 2 celdas) respecto al plano
@@ -411,7 +412,7 @@ principios de estilo, ningún personaje ni diseño concreto.
   - `render.debug_prelit = 1` pinta solo el prelight: rojo = sol, verde = cielo libre (amarillo =
     las dos cosas).
   - `HZ_INI=<ruta>` arranca con otro `engine.ini` (útil para comparar ajustes en paralelo).
-- **MatFX: efectos de material de la época** (`engine/render/MatFX.h`, `shaders/mesh.frag`). Es la
+- **MatFX: efectos de material de la época** (`engine/render/MatFX.h`, `shaders/mesh.slang`). Es la
   idea de las pasadas extra por material de los motores de PS2, reescrita para evaluarse en un solo
   fragment shader. Cada malla elige el efecto con `MeshBuilder::matFX(id)` y el id viaja en el
   vértice. Además, cada capa de textura tiene un efecto por defecto (`MeshBuilder::setLayerMatFX`),
@@ -435,18 +436,18 @@ principios de estilo, ningún personaje ni diseño concreto.
   - Al hornearlas (`weather` en `tools/bake_textures.py`): más contraste dentro de la textura,
     manchas irregulares a tres escalas, mugre en juntas y huecos, aristas gastadas más claras,
     churretones verticales en muros y piedra, y verdín. Cada capa tiene su dosis.
-  - En el shader (`macroGrime` en `shaders/common.glsl`): manchas de humedad y hollín de varios metros
+  - En el shader (`macroGrime` en `shaders/common.slang`): manchas de humedad y hollín de varios metros
     en el mundo, para que cada edificio y cada ladera salga distinto, y churretones largos en las
     paredes. La ropa queda limpia.
   - En las caras de los cortados del terreno, además, estratos horizontales de roca.
 - **Suelo variado**: manchas irregulares de 20 a 80 m en el mundo eligen, para cada bioma, entre su
-  textura base y dos variantes (`surfaceVaried` / `triplanarVaried` en `shaders/common.glsl`).
+  textura base y dos variantes (`surfaceVaried` / `triplanarVaried` en `shaders/common.slang`).
   - La roca también cambia: granito y roca con liquen.
   - En el borde de una mancha se mezclan dos capas por altura, así que como mucho se leen dos capas
     por píxel.
   - La variante aporta su dibujo, ±20 % de brillo y un 30 % de su tono sobre la media de la capa
     base, para no romper la paleta del bioma.
-- **Paredes de los cortados** (`cliffVaried` en `shaders/common.glsl`): en las caras casi verticales,
+- **Paredes de los cortados** (`cliffVaried` en `shaders/common.slang`): en las caras casi verticales,
   la roca usa las texturas de pared (estratos, roca de vetas o estratos pardos, en manchas).
   - Solo se proyectan en los dos planos laterales, con un mosaico de 14 × 6 m: los estratos quedan
     horizontales y estirados a lo largo de la pared.
@@ -476,7 +477,7 @@ ICO). El cielo y las nubes son cosas separadas.
   tono exacto de la paleta, con la saturación algo contenida (72 %). Encima van un resplandor ancho y
   suave alrededor del sol y de la luna, el disco solar, la luna con fases y las estrellas.
 - **Nubes**: son objetos aparte, dibujados después del cielo con su propio pipeline
-  (`shaders/clouds.vert`, `clouds.frag`).
+  (`shaders/clouds.slang`).
   - 46 sprites horizontales en una capa a 1,6–2,3 km sobre la cámara. Derivan con el viento del
     oeste, cada una a su velocidad.
   - La capa se repite cada 28 km alrededor de la cámara, como un fondo: caminar no las acerca. Las que
@@ -494,7 +495,7 @@ ICO). El cielo y las nubes son cosas separadas.
     Cada plano se vuelve transparente cuando se mira de canto (opacidad = |cos| del ángulo con la
     mirada), así que desde cualquier lado se ve una bola de algodón y nunca una lámina.
   - La simulación va en CPU (`engine/render/VolumetricClouds.cpp`) y se dibujan todas en un solo
-    draw instanciado (`shaders/vol_clouds.vert`, `vol_clouds.frag`), de lejos a cerca, con la
+    draw instanciado (`shaders/vol_clouds.slang`), de lejos a cerca, con la
     profundidad del monte pero sin escribirla.
   - 180 huecos. Mientras la cámara se mueve nacen 30 racimos por segundo de 5 nubes encadenadas,
     unos 200 m más allá del radio visible por delante. Cada racimo tiene su escala: de 20 a 500 m
@@ -585,7 +586,7 @@ de la luna sigue siendo astronómica; el timecyc solo decide los colores (`engin
     El timecyc puede variar el tinte y la cantidad según la hora.
 - **Trails** (`post.trails`, por defecto en "Sexta generación"; tecla Y). Es la realimentación de
   la imagen anterior, el "motion blur" de la época, en dos pasadas:
-  - `shaders/trails.frag` guarda una **historia**: la media exponencial de la imagen en el tiempo
+  - `trailsMain` (`shaders/post.slang`) guarda una **historia**: la media exponencial de la imagen en el tiempo
     (una copia en su sitio y otra desplazada en diagonal). El peso se da por frame de 30 Hz
     (`persistencia ^ (dt · 30)`), así decae igual por segundo a 30, 144 o 400 FPS.
   - La historia va en RGBA16F y en ping-pong. En 8 bits, con muchos FPS la corrección de cada frame
@@ -595,14 +596,14 @@ de la luna sigue siendo astronómica; el timecyc solo decide los colores (`engin
     precisión). Girar o mover la cámara ya no arrastra el paisaje; dejan estela lo que se mueve y
     las luces. `post.trails_reproject` (1) baja hasta 0 para volver al emborronado de cámara de la
     época. Un salto de más de 50 m reinicia la estela.
-  - `shaders/trails_comp.frag` suma la estela, que es la diferencia entre historia e imagen,
+  - `trailsCompositeMain` (`shaders/post.slang`) suma la estela, que es la diferencia entre historia e imagen,
     tintada **una sola vez**. Las claras se imponen y las oscuras velan a medias.
   - Antes, el tinte se aplicaba dentro de la realimentación y se acumulaba cada frame: con el tinte
     naranja el rojo de una imagen quieta subía ×1,02 a 30 FPS, ×1,18 a 200 y ×1,40 a 369 FPS. El
     color cambiaba con los FPS y con la escala de render. Ahora una imagen quieta sale idéntica.
   - Claves: `post.trail_persistence` (0,22), `post.trail_tint_r/g/b` y `post.trails_reproject`
     (menú Ctrl+M › Efectos › Trails › "Seguir a la cámara").
-- **Gradación lúgubre y fría** (`moodGrade` en `shaders/composite.frag`), activa en los estilos
+- **Gradación lúgubre y fría** (`moodGrade` en `shaders/composite.slang`), activa en los estilos
   "Sexta generación" y "PS2 clásico". Toma el aire apagado de ICO / Shadow of the Colossus, pero
   hacia el frío:
   - la penumbra pierde color, y los colores muy vivos (cielo cobalto, verde lima) se comprimen
