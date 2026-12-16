@@ -1,0 +1,636 @@
+# Angelical Engine
+
+Motor de mundo abierto 3D escrito desde cero en C++20 sobre Vulkan, con terreno procedimental,
+física Box3D, active ragdolls, ciclo día/noche y una cadena de post-procesado completa.
+Pensado para escalar desde GPUs antiguas (Vulkan 1.1, sin features modernas obligatorias) hasta
+hardware actual a cientos de FPS. Repositorio privado; lo usa el juego **Kiri** como submódulo
+(`angelical/`).
+
+## Contenido
+- `engine/`: la biblioteca `hz_engine` (núcleo, plataforma, RHI de Vulkan, render, mundo, animación,
+  física y menú de depuración).
+- `shaders/`: GLSL que se compila a SPIR-V en cada build (`bin/shaders/*.spv`).
+- `CMakeLists.txt`: descarga las dependencias (Vulkan-Headers, volk, VMA, GLFW, glm, Box3D y, si no hay
+  Vulkan SDK, glslang) y crea `hz_engine` y `hz_shaders`.
+
+## Compilar
+Lo normal es compilarlo dentro del juego (`add_subdirectory(angelical)`). Solo, para comprobar que la
+biblioteca y los shaders compilan:
+
+```
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+```
+
+Requisitos: Windows, Visual Studio 2022 (o Build Tools) con "Desktop development with C++" (incluye
+CMake y Ninja). No hace falta el Vulkan SDK.
+
+## Arquitectura
+
+```
+engine/
+  core/      Log, Config (.ini), Timer, JobSystem, MathUtil
+  platform/  Window (GLFW), Input
+  rhi/       Device, Swapchain, Resources (VMA), Pipeline (render passes, layouts, descriptores)
+  world/     Noise, TerrainGenerator, TerrainSystem (LOD), DayNightCycle
+  render/    Renderer, PostProcess, RenderSettings, Camera, MeshLibrary
+  physics/   PhysicsWorld (Box3D), ActiveRagdoll
+  Engine.*   bucle principal, paso fijo de física, limitador de FPS
+  render/    + MeshBuilder (geometría low-poly procedural), UiRenderer (HUD con fuente 5x7 sin texturas)
+  world/     + FoliageSystem (vegetación en streaming por celdas, LOD, viento, colisión)
+  anim/      HumanSkeleton (esqueleto compartido animación/ragdoll, FK e inversa), Animator
+             (clips por fotogramas clave, mezcla de locomoción, capas con máscara),
+             CharacterController (controlador cinemático)
+game/          Proyecto Samurái: SamuraiGame (mundo, HUD), Samurai (combate), RoninAI,
+               ThirdPersonCamera (estilo SA), JapanAssets (mallas y vegetación del Japón feudal)
+shaders/       GLSL → SPIR-V en tiempo de compilación
+```
+
+### Multinúcleo
+- `JobSystem` propio con colas de prioridad alta/baja; `wait()` ayuda a ejecutar trabajo en vez de bloquear.
+- Box3D usa el mismo pool de hilos (callbacks `enqueueTask/finishTask`).
+- Generación de chunks de terreno y de colisionadores de altura en hilos de prioridad baja.
+- Culling por frustum en paralelo (`parallelFor`) por vista (cámara + cascadas de sombra).
+
+### Rendimiento (`HZ_GPU_PROF=1`)
+`HZ_GPU_PROF=1` escribe en el registro, cada 2 s, el tiempo de GPU por pasada (media y mínimo; el
+mínimo es la medida limpia si otro programa comparte la GPU) y el reparto del CPU dentro de
+`render` (valla, adquirir, terreno, datos, grabar, enviar, presentar).
+
+Medidas tomadas:
+- **Post a resolución interna:** gradación, composición y estelas trabajan a resolución interna, y
+  solo la pasada final escala a la ventana (de 0,8 a 0,1 ms).
+- **Orden de dibujo:** primero los sólidos, después el terreno (lo tapado por edificios no se
+  sombrea) y al final el follaje.
+- **Muestreo del terreno:**
+  - Lectura estocástica solo de cerca: con más de dos texeles por píxel, una sola lectura.
+  - Roca, cortados y nieve solo donde la mezcla puede mostrarlos.
+  - La máscara de Edo hace una lectura por capa.
+- **Mallas:** relieve *emboss* solo a menos de 60 m. Normal sin invertir matrices por vértice: el
+  modelo es giro por escala.
+- **Vegetación incremental:** solo se reescanea al mover la cámara más de 4 m. Con la cámara quieta
+  cuesta 0 ms de CPU.
+- **Ruido por textura:** el ruido de valor del terreno y de las variantes de textura lee una textura
+  de ruido de 256×256 (`noiseTex`, binding 13): `tnoise2` hace una sola lectura `textureGather`, y
+  `vnoise3` hace dos. Antes eran unas 40 operaciones de ALU por octava. El agua y el cielo siguen con
+  el ruido de ALU.
+- **Luz por vértice precalculada:** en el modo per-vertex emulado, el vértice ya calcula N·L y el
+  brillo. El píxel solo los multiplica por el color del sol, en vez de repetir la luz de los tres
+  vértices del triángulo.
+- **Variantes sólidas (early-Z):**
+  - `terrain_*_solid` y `mesh_*_solid` no llevan `discard`: ni el tramado del fundido de LOD ni el
+    recorte de las tarjetas.
+  - Sin `discard`, la prueba de profundidad se hace antes de sombrear.
+  - Los nodos de terreno de la vista principal se ordenan de cerca a lejos. Los que se están
+    fundiendo van al final, con la variante que tiene tramado.
+- **Suelo lejano a sus medias** (`render.terrain_far_texels`, 2,5; 0 = apagado; también en el menú
+  de depuración, Luz y MatFX → RENDIMIENTO):
+  - Lejos, una textura de 64 px ya solo aporta su color medio, que es lo que dan sus últimos mips.
+    El renderer convierte "2,5 téxeles por píxel" en una distancia, según la resolución y el campo
+    de visión.
+  - Desde esa distancia, cada lectura del suelo se funde con la media de su capa, y a 1,6 veces ya
+    no se lee.
+  - La roca y los cortados tienen una baldosa mayor, así que conservan su textura hasta más lejos.
+  - Los nodos enteros más allá de esa distancia usan la variante `terrain_*_far`. En ella la media
+    es una constante, así que el compilador quita el muestreo y el shader necesita menos registros.
+  - Las manchas de bioma, las variantes, la nieve y la mugre siguen igual.
+- **Estadísticas de shaders:** `HZ_SHADER_STATS=1`, en GPUs AMD, activa `VK_AMD_shader_info` y
+  escribe en el registro los VGPR, SGPR, LDS y scratch de cada pipeline de escena. El terreno usa
+  unos 125 VGPR de 256, las mallas 72, el agua 112 y el cielo 95. Con `HZ_GPU_PROF=1`, además, cada
+  2 s salen los triángulos e instancias de mallas sólidas y con tarjetas. Si se añade
+  `HZ_MESH_STATS=1`, también salen las mallas que más triángulos ponen.
+- **Probado y descartado: VRS.** El driver de AMD en Windows anuncia
+  `VK_KHR_fragment_shading_rate` (RX 6600), pero ignora tanto la tasa por primitiva como la de
+  pipeline: `gl_ShadingRateEXT` siempre vale 0. El código se quitó.
+
+Cifras (RX 6600, 1586×893 al 100 %, calidad alta, 11:00, mínimo de `HZ_GPU_PROF` en tiradas
+alternadas; comparación visual en `docs/rendimiento_antes_despues.jpg`). Los shaders anteriores ya
+corren con las variantes sólidas y el orden de nodos:
+
+| Vista | Shaders anteriores | Ahora | Terreno | Follaje | Post |
+|---|---|---|---|---|---|
+| Bosque (`HZ_GEO_VIEW=138.47,35.53,138.46,35.531,2,18`) | 3,90 ms | 3,40 ms (~295 FPS) | 1,44 → 1,20 | 1,74 → 1,43 | 0,30 |
+| Callejón (`HZ_EDO_VIEW=240,31,190,30,1.7,14`) | 4,01 ms | 3,19 ms (~315 FPS) | 1,77 → 1,49 | 0,78 → 0,67 | 0,29 |
+
+- El objetivo de 2,5 ms (400 FPS) aún no se alcanza en estas dos vistas.
+- Lo que queda en el terreno es el sombreado del suelo cercano, la mezcla de capas de textura.
+- En el follaje queda la superficie que cubren las tarjetas, no los triángulos:
+  - las tarjetas a más de 60 m cuestan ~0,5 ms;
+  - quitar la mitad de las tarjetas del LOD1, o adelantar el LOD1 a 100 m, solo ahorra 0,1 ms.
+- Con otro juego usando la GPU a la vez, las pasadas largas se inflan mucho. Se compara siempre con
+  medidas alternadas.
+
+La resolución interna por defecto es el 100 % de la ventana (`render_scale`). Los estilos PS2 y
+`internal_height = 448` fijan 448 líneas.
+
+### GPU
+- Reversed-Z con plano lejano infinito (precisión de profundidad para distancias de kilómetros).
+- Render relativo a la cámara con posición en `double`: sin temblores lejos del origen.
+- Terreno: quadtree con LOD continuo, faldones anti-grietas, pool fijo de vértices en VRAM
+  (16 bytes por vértice) y **un único `vkCmdDrawIndexedIndirect` por vista**.
+  - Densidad de PS2: nodos de 8×8 cuadros, con un vértice cada 8 m en LOD0. Cada nivel dobla el
+    lado del nodo, hasta 16 km.
+  - **LOD focalizado por error de silueta** (`engine/world/TerrainSystem.cpp`). El detalle no se
+    reparte por distancia, sino por cuánto cambiaría la silueta:
+    - **Triangulación adaptativa dentro de cada nodo (RTIN):** triángulos rectángulos que solo se
+      parten si el punto medio de su hipotenusa se aleja de la recta entre sus extremos. El umbral
+      es de 0,05 m en LOD0 y del 6 % de la separación en los demás niveles. Las llanuras quedan con
+      2 triángulos por nodo, y las cimas, crestas y cortados conservan sus vértices. La malla no
+      tiene grietas. A pleno detalle da la rejilla con diagonales en tablero que usa
+      `TerrainGenerator::height`, así que el jugador pisa lo que ve. Cada nodo lleva sus propios
+      índices (pool de 768 por slot), y los faldones solo cuelgan de los vértices de borde que la
+      malla usa.
+    - **Error de cada nodo:** al generarlo se muestrea su malla simplificada en una rejilla hasta
+      4 veces más fina y se compara con la superficie real. Un pico que el nivel grueso pierde da
+      un error grande.
+    - **Selección con presupuesto:** desde las raíces se divide siempre el nodo cuyo error
+      proyectado en pantalla es mayor. Se para cuando el error baja de `render.terrain_error_px`
+      o se agota `render.terrain_triangles` (24.000 en calidad alta; de 10.000 en Potato a 40.000
+      en Ultra). El presupuesto se gasta primero en las siluetas que más cambian, así que las
+      montañas ya no encogen ni desaparecen al cambiar de nivel. Una histéresis (70 % del umbral
+      y +25 % de prioridad para lo que ya estaba dividido) evita que parpadee en el límite.
+    - Siempre a pleno detalle a menos de `render.terrain_near_full` m (96) de la cámara. En las
+      regiones de detalle (Edo, `TerrainSystem::addDetailRegion`) manda la distancia
+      (`render.lod_factor`).
+    - En las vistas de prueba quedan 6.000–15.000 triángulos de terreno en pantalla (antes,
+      14.000–17.000). Con `render.wireframe = true` se ve el reparto: denso en las crestas y
+      abierto en las laderas lisas.
+  - **Fundido con tramado entre niveles:** lo que entra aparece y lo que sale se sigue dibujando
+    durante `render.terrain_lod_fade` s (0,6; 0 = corte seco). Al dividir un nodo, el padre (sale)
+    y los hijos (entran) empiezan a la vez y se reparten los píxeles con un patrón de Bayer 4×4
+    complementario (*screen-door*, `lodDither` en `shaders/terrain.frag`). No deja huecos ni
+    dibuja dos veces el mismo píxel. Si un nodo da la vuelta a mitad, el fundido sigue desde
+    donde iba.
+  - Con triángulos grandes, la luz por vértice marca las caras del relieve, como en la época.
+  - Montañas suaves pero irregulares, sin escalones (`cliffRock` en
+    `engine/world/TerrainGenerator.cpp`). Las antiguas terrazas apiladas parecían pirámides
+    escalonadas y se quitaron.
+    - Donde la pendiente del mapa pasa de ~0,3, el contorno del macizo se deforma (*domain warp*
+      de ~110 m).
+    - Se le suman espolones afilados (~210 m), barrancos en V que bajan por la ladera (~85 m) y
+      abultamientos (~120 m).
+    - Cuanto más empinada es la ladera, más se rompe: los picos ganan agujas y hombros en lugar
+      de quedar como conos lisos.
+    - El personaje no puede subir por pendientes de más de ~55° y se desliza a lo largo de la pared.
+  - Peñascos: masas de roca redondeadas de 6–16 m en laderas y al pie de los cortados, que se ven
+    hasta 2,6 km.
+  - `TerrainGenerator::height` devuelve la altura de esa malla (rejilla de 8 m y las mismas
+    diagonales), no la del campo continuo. Así jugador, árboles y edificios pisan exactamente lo
+    que se ve. `fieldHeight` queda para generar los vértices.
+- Mallas instanciadas (cubos, esferas, cápsulas) en un buffer de instancias.
+- Pipeline cache en disco, frames en vuelo configurables, Mailbox sin vsync.
+- Fallbacks automáticos si faltan multiDrawIndirect, geometry shader, anisotropía, etc.
+
+### Máquinas antiguas
+Preset `Potato`: render al 60 %, sin sombras ni nubes, bloom clásico a ¼ de resolución, menos
+distancia de terreno y menos nodos. Para ganar aún más, se combina con `lighting = 1` (per-vertex).
+Sólo se exige Vulkan 1.1 con render passes clásicos.
+
+## Dirección de arte: "Sexta generación" texturizada (por defecto)
+Estilo de los juegos de PS2 y principios de PS3 que sirven de referencia (ICO, Shadow of the
+Colossus, GTA San Andreas, Red Dead Redemption). Se toman solo principios técnicos y de estilo.
+- **Texturas de baja resolución y comprimidas.** 61 capas de superficie. Las recetas dibujan a 128 px;
+  el horneado las reduce a **64×64 px** (Lanczos + enfoque suave) y las comprime en **BC3/DXT5**
+  (S3TC, el formato de la época en PC y Xbox), con un byte por texel.
+  - El array entero ocupa 0,32 MB de VRAM, frente a 5,3 MB en RGBA8 a 128 px.
+  - El compresor está en `tools/bcn.py` (numpy): eje principal y mínimos cuadrados
+    para el color, 8 niveles para el alfa (altura o recorte).
+  - `python tools/bake_textures.py --size 128` hornea la versión grande.
+  - El formato es `HZTEX002`. Si la GPU no admite BC, el motor las descomprime a RGBA8 al cargar.
+  - Cada textura conserva su paleta indexada de 256 colores (CLUT, como en la consola) antes de
+    comprimirse, y tiene mipmaps:
+  - suelos: hierba, hierba seca, tierra, arena, arena coralina, barro, musgo, hojarasca, flores,
+    ceniza roja con azufre y nieve;
+  - rocas: roca con líquenes, estratos, caliza y basalto;
+  - vegetación: corteza, hojas y agujas;
+  - construcción: ladrillo, madera y tela;
+  - 12 variantes de las anteriores para variar el suelo (`VARIANTS` en `tools/bake_textures.py`):
+    - hierba tupida;
+    - pradera con calvas secas;
+    - hierba seca con tierra;
+    - suelo pedregoso;
+    - arena con guijarros;
+    - granito;
+    - roca con liquen;
+    - pinocha;
+    - musgo con hojarasca;
+    - barro con hojas;
+    - escoria;
+    - calle con grava.
+
+    Cada variante reutiliza la receta de su capa con otras fotos de origen, la foto girada, otro
+    tinte y otra semilla. Van al final del archivo, así que los índices anteriores no cambian.
+  - 4 texturas nuevas, diseñadas a partir del estudio de ICO, Shadow of the Colossus y GTA San
+    Andreas. De esos juegos se toman solo principios, no píxeles: rasgos grandes que se leen a
+    128 px y poco ruido fino. Son procedurales, con grano de las fotos CC0:
+    - roca de vetas curvas (`ROCKFLOW`);
+    - pared de cortado en estratos claros con líneas oscuras finas (`CLIFFBAND`);
+    - tierra seca agrietada en placas grandes (`CRACKED`);
+    - pradera casi lisa (`MEADOW`).
+  - Texturizado del terreno rehecho a mano según `docs/guia_texturas.md`.
+    Las referencias son juegos de la época, y de ellos se toman solo principios. Cada textura es un
+    dibujo procedural de escala media con una paleta pintada de 3 a 5 tonos; la foto CC0 solo aporta
+    grano (conjunto `DESIGN`):
+    - hierba: zonas de sol y sombra a pinceladas;
+    - hierba seca: paja peinada por el viento;
+    - tierra: ocre con manchas pardas y guijarros;
+    - granito: remolinos, vetas y liquen;
+    - basalto: facetas;
+    - musgo (koke): cojines;
+    - nieve: ondulada;
+    - barro: con charcos.
+  - 5 suelos propios de bioma, para el Japón de los mitos:
+    - nieve que se funde (`SNOWPATCH`);
+    - hojarasca de bambú (`BAMBOOLEAF`);
+    - alfombra de hojas de arce en otoño (`MAPLELEAF`);
+    - pétalos de cerezo sobre la hierba (`PETALGRASS`);
+    - arena volcánica negra con escoria (`VOLCANICASH`).
+
+    Las variantes pradera con calvas (`GRASS3`) y suelo pedregoso (`DIRT2`) tienen ahora receta
+    propia. En `shaders/terrain.frag` el suelo toma el 70 % del tono de la paleta de la textura;
+    el mapa de biomas fija el brillo a gran escala y aporta un 30 % del matiz.
+
+  Los detalles (briznas, guijarros, grietas, juntas) se dibujan grandes y con contraste, para que se
+  lean a 128 px y a 448 líneas. Se generan con `tools/bake_textures.py`, que
+  escribe `assets/textures/surfaces.hztex` y una hoja de contacto en
+  `docs/texturas_preview.png`.
+- **Terreno por bioma.**
+  - Cada bioma tiene su textura de suelo. Se mezclan entre los 4 texeles vecinos del mapa con pesos
+    bilineales más la altura de la textura, así las transiciones son irregulares y no siguen una
+    cuadrícula.
+  - El color pintado del mapa fija el tono a gran escala. La textura aporta el detalle y un 40 % de
+    su propio color.
+  - A lo lejos los mipmaps convergen al color del mapa, que es el mismo de los SLOD.
+  - En los taludes hay roca triplanar según el bioma: basalto en volcanes, caliza en el karst y
+    Okinawa, estratos en dunas y costa. Por altura hay nieve, y en la orilla, arena.
+- **Mallas texturizadas.** `MeshBuilder::surface(capa, baldosa, propio)` asigna la textura de cada
+  primitiva. Se proyecta en triplanar en espacio del modelo, así viaja con la instancia y con el
+  viento. `propio` decide cuánto manda el color de la textura frente al tono del vértice: la corteza
+  y la roca usan sobre todo el color real, y las hojas, el tono de cada especie.
+- **Follaje de tarjetas con transparencia.** Todo el follaje son quads con textura recortada (alpha
+  test al 50 %), la técnica de la época; no hay copas esféricas:
+  - 9 texturas de tarjeta más en el mismo array (30 capas): hojas, agujas, fronda, flor de cerezo,
+    hierba, arce, bambú y dos siluetas de árbol entero para el SLOD. Se dibujan a 512 px, se reducen
+    a 128 y cada mip reescala su alfa para conservar la cobertura (no se "deshacen" a lo lejos).
+  - `cardCrown()` reparte tarjetas por un elipsoide (espiral de Fibonacci con jitter, giro e
+    inclinación al azar) más 3 planos cruzados interiores. Sus normales son "de volumen", mezcladas
+    desde el centro de la copa, así el Gouraud ilumina la copa como una masa y no como láminas sueltas.
+  - Coníferas: ramas tendidas y colgantes de agujas por piso. Palmeras, cícadas y helechos: frondas
+    con UV. Hierba, susuki, carrizo, sasa y bambú: tarjetas cruzadas. SLOD: 3 tarjetas cruzadas con
+    la silueta, de 12 triángulos.
+  - Las tarjetas son de doble cara, llevan UV propia (`MeshVertex::uv`) y el bit 24 de `surface`. La
+    sombra también hace alpha test (`mesh_shadow.frag`), así las copas proyectan manchas de hojas.
+  - **Bordes graduales, como la vegetación de Vice City y San Andreas** (`render.foliage_soft_edge`;
+    0 vuelve al recorte duro):
+    - En el horneado (`feather_card` en `tools/bake_textures.py`), cada tarjeta recibe alrededor
+      del recorte una franja de alfa por debajo de 0,5 que baja poco a poco (desenfoque gaussiano
+      de la máscara, ~2,6 téxeles a 128 px).
+    - El color de la hoja se extiende a esa franja (convolución normalizada), así el borde no se
+      oscurece con el fondo de la textura.
+    - En el juego, todo lo que pasaba el recorte duro (alfa ≥ 0,5) sigue opaco: no se pierde ningún
+      píxel. La franja se mezcla **hacia fuera** con semitransparencia (`mesh.frag`).
+    - De lejos, donde la franja ocupa menos de `foliage_soft_edge` píxeles internos (2 por defecto),
+      se ensancha hasta ese mínimo.
+    - La pasada opaca dibuja solo el núcleo y escribe profundidad.
+    - Al final de la escena, después del cielo y el agua, una segunda pasada (`mesh_edge.frag`)
+      mezcla la franja sin escribir profundidad.
+    - Esa pasada solo dibuja los triángulos de tarjeta: la librería los guarda al final de cada malla
+      (`MeshRange::cardFirstIndex/cardIndexCount`).
+- **Luz per-vertex emulada por píxel** (ver Iluminación), resplandor clásico ancho, neblina luminosa,
+  sombras levantadas (`ambient_boost`), resolución interna completa y color algo lavado.
+- `render.textures = false` vuelve al color de vértice.
+
+## Dirección de arte: estilo "Gráfico" (F1)
+Imita un fondo pintado de animación: color plano, formas redondeadas, spray y neblina por capas.
+Las referencias están en `docs/referencias_arte`. De ellas se toman solo
+principios de estilo, ningún personaje ni diseño concreto.
+- **Luz en dos tonos.** Cada superficie tiene un tono de luz y uno de sombra tintada (lavanda de
+  día, índigo de noche), sin brillos especulares.
+- **Punteado de spray.** Cerca de la cámara, la frontera luz/sombra se resuelve con puntos redondos
+  de spray fijos en el mundo, no con un corte limpio.
+- **Paleta según la hora.** Cielo en degradado plano, luz, sombra y niebla cambian con la altura del
+  sol: amanecer rosa, día turquesa y menta, atardecer rosa y naranja, noche índigo.
+- **Niebla por capas.** Perspectiva aérea escalonada en 6 capas: las montañas lejanas se apilan como
+  recortes de papel.
+- **Terreno pintado.** Manchas grandes de color plano con bordes limpios (musgo, verde amarillento,
+  verde azulado), roca lavanda, arena cálida y un salpicado fino de motas claras y oscuras.
+- **Vegetación.**
+  - Copas en forma de "hongo", de dos tonos: cara alta clara, vientre plano y oscuro y gotas
+    colgando del borde. Cerezos rosa a lavanda, arces rojo anaranjado, pinos verde azulado.
+  - Troncos casi negros y curvos, con ramas finas que se enroscan en espiral fuera de la copa.
+  - Hierba de briznas grandes y curvas, oscura en la base y clara en la punta. La recorren olas de
+    ráfaga que la doblan y la aclaran.
+- **Personajes** (`CharacterModel`), modelados al modo de ICO:
+  - Una sola piel lisa y continua de pocos polígonos, con skinning en la GPU
+    (`Renderer::drawSkinned`). Los huesos de cada personaje van como instancias extra en el mismo
+    SSBO y el vértice lleva dos huesos y su peso en el campo `fx`.
+  - El detalle va pintado en un atlas de 256 px por UV (`bake_character.py`,
+    capa 66 del array): cara de tinta, mechones, pliegues, canto del panel cruzado, vetas de la
+    madera y la tira roja.
+  - El jugador sigue las ilustraciones: chico delgado con kimono negro hasta los tobillos, mangas
+    enormes de campana que cuelgan del hombro, cuello cruzado con la línea blanca del kimono
+    interior, geta con tira roja y pelo negro abundante en mechones gruesos.
+  - Las mangas y los faldones son huesos de tela: péndulos amortiguados que se quedan atrás al
+    correr y caen al levantar los brazos.
+  - Los ronin usan la misma malla teñida con sus colores, con waraji y coleta o sombrero.
+- **Luz de personaje al estilo de ICO** (`characterLight` en `shading.glsl`, jugador y ronin): sol
+  envolvente sin terminador duro, sombras que no los apagan, relleno del cielo sin su tinte azul,
+  halo de silueta más fuerte a contraluz y color algo lavado.
+- Contornos de tinta, grano de papel y FXAA. Los estilos PS2 siguen disponibles con F1.
+
+## Iluminación
+- **Per-pixel**: Blinn-Phong normalizado + Fresnel de Schlick, luz ambiental hemisférica.
+- **Per-vertex** (Gouraud): luz evaluada en el vertex shader.
+- **Cel shading**: bandas configurables con borde antialiasado, brillo duro según rugosidad, rim light.
+- **Gráfico**: dos tonos con sombra tintada y punteado de spray (ver arriba).
+- **Per-vertex emulado por pixel** (por defecto en "Sexta generación"):
+  - Cada fragmento recibe los valores sin interpolar de los 3 vértices de su triángulo, mediante
+    `VK_KHR_fragment_shader_barycentric` (`pervertexEXT`).
+  - Evalúa el mismo modelo de luz que el vertex shader Gouraud (difusa, especular y ambiente
+    hemisférico) en cada vértice, y lo interpola con `gl_BaryCoordEXT`. El resultado es idéntico al
+    per-vertex: brillos lavados, facetas, luz que "salta" entre vértices. Las caras traseras se
+    iluminan con la normal del vértice, igual que en Gouraud.
+  - Como todo ocurre en el fragmento, se pueden sumar técnicas por píxel. Hoy son las sombras (con
+    aspecto de prelight), las texturas y la niebla; más adelante, luces locales o lo que haga falta.
+  - Cuesta casi lo mismo que el per-pixel normal: unos 370 FPS frente a 380 con 40.000 instancias en
+    una RX 6600.
+  - Alternativas:
+    - GPU sin esa extensión: geometry shader que entrega el triángulo (unas 4,5 veces más lento con
+      mucha vegetación).
+    - Sin geometry shader: per-vertex real.
+- Opcional: *snap* de vértices estilo PSX.
+- **Sombras prelight según la hora** (por defecto, `engine/render/PrelightShadows`). No hay sombras
+  dinámicas ni se dibuja la escena desde el sol. En su lugar, una textura imita la luz horneada de
+  los juegos de PS2 y se rehace en segundo plano cuando el sol se mueve.
+  - La textura es un mapa de **altura iluminada**: para cada texel guarda a qué altura empieza
+    la luz. Se calcula en la CPU (hilos de baja prioridad): se recorre un campo de alturas hacia el
+    sol. Ese campo incluye el terreno, los volúmenes de los árboles (cúpulas) y los de los edificios
+    de Edo (cajas).
+  - El shader solo compara la altura del píxel con la del texel: una lectura, sin pase de sombras.
+  - Dos niveles de 384×384 (R16G16F, el segundo canal es la oclusión del prelight de vértice): 2 m por texel alrededor de la cámara (768 m) y 24 m para los
+    montes lejanos (9 km). El filtrado lineal deja bordes blandos, como un color de vértice.
+  - Se rehace al girar el sol 1° (1,5° el nivel lejano) o al moverse la cámara. La versión nueva se
+    funde con la anterior en 1,5 s, así que la sombra "se arrastra" con la hora.
+  - Los personajes llevan una sombra de mancha (*blob*) proyectada bajo los pies, como en la época.
+  - Ahorro: sin las 3 cascadas, los árboles y Edo se dibujan una vez en vez de cuatro (de 200-430
+    draws a 73-133). En 6 vistas de prueba, con 6 instancias a la vez, se pasa de 22-43 FPS con
+    cascadas a 46-75 FPS (unos +70 %). Una instancia sola va a ~160 FPS.
+  - `render.shadow_maps = true` en `engine.ini` recupera las cascadas (estables, PCF de 1/4/9
+    muestras y, con per-vertex emulado, lectura en una rejilla de 1 m, `shadowPrelit`).
+- **Prelight de vértice** (estilo "Sexta generación", modos per-vertex y per-vertex emulado). La
+  luz de ICO es casi toda horneada en los colores de vértice: muy contrastada y angular, con
+  sombras que siguen los triángulos. Aquí cada vértice lleva su prelight y se interpola como
+  Gouraud, en lugar de evaluar la sombra por píxel:
+  - **Sol** (`prelit.x`): el vertex shader lee el mapa de altura iluminada (`prelightSun` en
+    `shaders/common.glsl`) en la posición del vértice. Una sombra que cae a mitad de un triángulo
+    se reparte entre sus vértices y deja bordes en diagonal, como en PS2.
+  - **Oclusión** (`prelit.y`), de tres fuentes que se combinan:
+    - Terreno: al generar cada nodo, horizonte en 8 direcciones (a 1 y 2 celdas) respecto al plano
+      tangente. Se guarda en el byte alto de `gz` (`TerrainSystem.cpp`). Las laderas lisas no
+      se oscurecen; los barrancos, los cauces y los pies de los taludes sí.
+    - Mallas: `bakeVertexOcclusion` (`MeshBuilder.cpp`) lanza 24 rayos por vértice al registrar la
+      malla, contra la propia geometría (las hojas cuentan menos). Se guarda en los bits 25-31 de
+      `surface`. El personaje y la katana no lo llevan (`Renderer::setBakeOcclusion`).
+    - Entorno: el mapa de prelight tiene un segundo canal (R16G16F) con la oclusión del cielo a
+      ras de suelo, calculada en los mismos hilos que la sombra: horizonte de 12 m alrededor
+      (edificios, copas), techo bajo aleros y copas, y 72 m en el nivel lejano para gargantas y
+      valles. Oscurece el suelo al pie de los muros y bajo los árboles, y la base de las mallas.
+  - La oclusión apaga el ambiente (`render.occlusion`, por defecto 0,85) y parte del sol
+    (`render.occlusion_sun`, 0,45).
+  - "Sexta generación" sube el sol (`render.sun_boost` = 1,3) y desatura el ambiente
+    (`render.ambient_saturation` = 0,45; `ambientBoost` = 1). Las caras al sol quedan claras y la
+    penumbra queda gris fría, como el prelight de ICO.
+  - `render.debug_prelit = 1` pinta solo el prelight: rojo = sol, verde = cielo libre (amarillo =
+    las dos cosas).
+  - `HZ_INI=<ruta>` arranca con otro `engine.ini` (útil para comparar ajustes en paralelo).
+- **MatFX: efectos de material de la época** (`engine/render/MatFX.h`, `shaders/mesh.frag`). Es la
+  idea de las pasadas extra por material de los motores de PS2, reescrita para evaluarse en un solo
+  fragment shader. Cada malla elige el efecto con `MeshBuilder::matFX(id)` y el id viaja en el
+  vértice. Además, cada capa de textura tiene un efecto por defecto (`MeshBuilder::setLayerMatFX`),
+  porque el efecto va con el material.
+  - **Reflejo (env map)**: mapa esférico de 64 px (brillo de cielo, acero o barniz, pintados en
+    código). Se busca con la normal en espacio de cámara: el brillo resbala por la pieza al girar la
+    cámara, como en los coches de la época. También puede usar el vector reflejado. Se suma encima
+    de la luz, con la luz del cielo del momento, y se apaga de noche y en la oclusión horneada.
+  - **Relieve (bump "emboss")**: la luminancia de la textura se compara con ella misma desplazada
+    1,5 téxeles hacia el sol, en el espacio de la malla. Solo actúa con sol directo.
+  - **Doble pasada**: segunda textura con su propia baldosa. Modos: modular ×2, mezclar, parches por
+    ruido del mundo (musgo, polvo) o sumar.
+  - **UV animada**: desplazamiento continuo y vaivén.
+  - En el juego (`registerGameMatFX`, `game/JapanAssets.cpp`):
+    - Tejas vidriadas: brillo frío y relieve. Namako: brillo y relieve.
+    - Piedra de muralla y ladrillo: relieve. Roca y caliza: relieve y parches de musgo.
+    - Madera y corteza: vetas en relieve.
+    - Katana: hoja de acero pulido. Habaki y kashira: brillo dorado. Saya: laca negra.
+    - Estandartes nobori: trama que ondula.
+- **Texturas sucias al estilo de ICO / Shadow of the Colossus**:
+  - Al hornearlas (`weather` en `tools/bake_textures.py`): más contraste dentro de la textura,
+    manchas irregulares a tres escalas, mugre en juntas y huecos, aristas gastadas más claras,
+    churretones verticales en muros y piedra, y verdín. Cada capa tiene su dosis.
+  - En el shader (`macroGrime` en `shaders/common.glsl`): manchas de humedad y hollín de varios metros
+    en el mundo, para que cada edificio y cada ladera salga distinto, y churretones largos en las
+    paredes. La ropa queda limpia.
+  - En las caras de los cortados del terreno, además, estratos horizontales de roca.
+- **Suelo variado**: manchas irregulares de 20 a 80 m en el mundo eligen, para cada bioma, entre su
+  textura base y dos variantes (`surfaceVaried` / `triplanarVaried` en `shaders/common.glsl`).
+  - La roca también cambia: granito y roca con liquen.
+  - En el borde de una mancha se mezclan dos capas por altura, así que como mucho se leen dos capas
+    por píxel.
+  - La variante aporta su dibujo, ±20 % de brillo y un 30 % de su tono sobre la media de la capa
+    base, para no romper la paleta del bioma.
+- **Paredes de los cortados** (`cliffVaried` en `shaders/common.glsl`): en las caras casi verticales,
+  la roca usa las texturas de pared (estratos, roca de vetas o estratos pardos, en manchas).
+  - Solo se proyectan en los dos planos laterales, con un mosaico de 14 × 6 m: los estratos quedan
+    horizontales y estirados a lo largo de la pared.
+  - Toman el tono de la roca del bioma: basalto oscuro en los volcanes, caliza blanca en el karst.
+- **Texturas estocásticas**: las capas naturales (hierba, tierra, arena, roca, nieve, musgo, barro,
+  calle...) se leen con un mosaico hexagonal (Heitz y Neyret, rejilla de Mikkelsen) para que la
+  repetición no forme una rejilla visible.
+  - Cada hexágono lee la textura con un desplazamiento aleatorio.
+  - Los 3 vecinos se mezclan con pesos afilados por el relieve de la textura (canal alfa) y conservan
+    el contraste respecto a la media.
+  - Sin giro: la luz rasante horneada sigue viniendo del mismo lado.
+  - Las capas de patrón regular (tejas, ladrillo, tablas, sillares, tela, hojas) siguen en mosaico
+    normal para no romper sus hileras.
+
+## Día / noche
+Posición astronómica del sol según latitud y día del año, luna con fases, transmitancia atmosférica
+(atardeceres rojizos), estrellas que titilan, niebla exponencial en altura con integral analítica y
+exposición guiada por la hora.
+
+### Cielo pintado y niebla
+El cielo no busca realismo: es un fondo pintado al estilo de los juegos de N64/PS2 (Ocarina of Time,
+ICO). El cielo y las nubes son cosas separadas.
+- **Cielo**: solo un degradado de 4 tonos elegidos en colores de pantalla: azul real en el cenit, azul vivo,
+  horizonte azul claro y una franja blanquecina pegada al horizonte. Hay 5 paletas según la altura del
+  sol (noche azul tinta, crepúsculo, atardecer naranja y violeta, mañana y mediodía) que se mezclan
+  entre sí. El shader invierte la exposición y el tonemapper del post, así que el cielo se ve con el
+  tono exacto de la paleta, con la saturación algo contenida (72 %). Encima van un resplandor ancho y
+  suave alrededor del sol y de la luna, el disco solar, la luna con fases y las estrellas.
+- **Nubes**: son objetos aparte, dibujados después del cielo con su propio pipeline
+  (`shaders/clouds.vert`, `clouds.frag`).
+  - 46 sprites horizontales en una capa a 1,6–2,3 km sobre la cámara. Derivan con el viento del
+    oeste, cada una a su velocidad.
+  - La capa se repite cada 28 km alrededor de la cámara, como un fondo: caminar no las acerca. Las que
+    salen por un lado entran por el otro, con un fundido.
+  - Vistas desde abajo, las lejanas se aplastan en jirones sobre el horizonte y toman el tono del
+    cielo que tienen detrás.
+  - Su color sale de la paleta de la hora (panza azulada, cara al sol blanca). Tapan el sol y las
+    estrellas.
+  - Las formas están en `assets/textures/clouds.hzsky`: un atlas de 8 nubes de 256×128 con mipmaps.
+- **Nubes "volumetricas"** (al volar alto): bancos de bruma que se atraviesan con la cámara libre o
+  desde las cumbres. Imitan las de los sandbox de PS2 de 2004. La técnica se estudió en gta-reversed
+  (`CClouds::VolumetricClouds*`), solo como referencia; el código y la textura son propios.
+  - No hay volumen de verdad. Cada nube es un asterisco de **tres planos perpendiculares** (uno
+    vertical de frente, uno horizontal y otro vertical de lado) con una nube del atlas del cielo.
+    Cada plano se vuelve transparente cuando se mira de canto (opacidad = |cos| del ángulo con la
+    mirada), así que desde cualquier lado se ve una bola de algodón y nunca una lámina.
+  - La simulación va en CPU (`engine/render/VolumetricClouds.cpp`) y se dibujan todas en un solo
+    draw instanciado (`shaders/vol_clouds.vert`, `vol_clouds.frag`), de lejos a cerca, con la
+    profundidad del monte pero sin escribirla.
+  - 180 huecos. Mientras la cámara se mueve nacen 30 racimos por segundo de 5 nubes encadenadas,
+    unos 200 m más allá del radio visible por delante. Cada racimo tiene su escala: de 20 a 500 m
+    de ancho y de 20 a 200 m de alto. Al acercarse aparecen con un fundido de 100 m y, al pasar del
+    radio, se borran.
+  - Al llegar (despegue, teletransporte) se llena de golpe todo el radio. No se siembran dentro
+    del monte. Derivan con el mismo viento que la capa alta.
+  - Solo existen por encima de una altura sobre el mar: al subir aparecen en 1,3 s y al bajar se
+    van igual. A unos metros de la cámara se abren, para no tapar la pantalla al cruzarlas.
+  - Color de la paleta de la hora: la copa al sol, la panza en sombra y un borde dorado a
+    contraluz. En la pantalla roban unos 0,07 ms de GPU.
+  - Claves en `[render]`: `vol_clouds` (true), `vol_cloud_density` (1 = 180 nubes),
+    `vol_cloud_distance` (600 m), `vol_cloud_altitude` (300 m) y `vol_cloud_wind` (3 m/s). Están
+    también en Ctrl+M › Efectos › Nubes volumétricas. Comparación: `docs/nubes_volumetricas.jpg`.
+- **Niebla**: tiene el color del horizonte pintado en el rumbo de cada objeto, así el paisaje lejano se
+  funde con el cielo que tiene detrás, sin raya. Suma dos capas:
+  - Niebla en altura: densidad 0,00036 y caída 0,0016.
+  - Niebla de distancia de dibujo, como en PS2: empieza al 30 % de `render.view_distance` y lo tapa
+    todo al 88 %. Así nunca se ve dónde termina el terreno ni cómo se cargan los trozos lejanos,
+    aunque se vuele a miles de metros.
+
+  Bajo el horizonte, el fondo es exactamente el color de la niebla. Se ajusta con
+  `render.fog_density`, `render.fog_height_falloff` y `render.view_distance` en `engine.ini`.
+
+`tools/bake_sky.py` hornea el atlas de nubes a partir de un cielo de **ambientCG** (DaySkyHDRI057B,
+CC0), la misma biblioteca que las texturas. De la foto solo se toma la forma de las nubes:
+1. Quita el sol.
+2. Separa las nubes del cielo azul (su azul relativo al cielo despejado de la misma fila y a la
+   misma distancia del sol).
+3. Recorta las 8 nubes sueltas más grandes, cada una con su borde blando y sin vecinas.
+4. Les da a todas el mismo desenfoque y guarda densidad y luz, sin su color.
+
+### Ciclo de tiempo (timecyc)
+Como el `timecyc` de los sandbox de la época: una tabla de franjas horarias con todos los colores de
+la escena; entre franjas se interpola linealmente (con vuelta de medianoche). La posición del sol y
+de la luna sigue siendo astronómica; el timecyc solo decide los colores (`engine/world/TimeCycle`).
+- Archivo: `assets/timecyc.dat` (otra ruta con `world.timecyc` en `engine.ini`). Una línea por
+  franja, 38 números: hora · sol/luna (luz directa, lineal HDR) · ambiente del cielo · ambiente del
+  suelo · niebla · exposición · densidad de niebla (×) · cielo pintado (arriba, medio, horizonte,
+  banda, nube con luz, nube en sombra; sRGB) · tinte del filtro PS2 (× `post.vc_tint`) · cantidad
+  del filtro (× `post.vc_glow`) · trails (× `post.trail_persistence`). `enabled = 0` lo desactiva.
+- Si no existe, el juego genera 24 franjas (una por hora) con los valores del cielo físico, que se
+  ven igual que antes. Se edita y se guarda en el juego con el menú de depuración.
+
+### Menú de depuración (Ctrl+M)
+`engine/tools/DebugMenu`. Mientras está abierto el juego no recibe teclado ni ratón.
+- **Teclas**: flechas arriba/abajo eligen la fila; izquierda/derecha cambian el valor (mantener
+  repite; Mayús ×10, Alt ×0,1); Intro o Espacio ejecutan acciones y alternan sí/no; RePág/AvPág
+  (o Tab) cambian de página; **Ctrl+S guarda todo**; Ctrl+M o Esc cierran.
+- **Efectos**: modo de bloom, filtro PS2 (cantidad, tinte, desplazamiento), bloom moderno y
+  clásico, trails (persistencia y tinte), exposición, contraste, saturación, brillo, gamma,
+  gradación fría, viñeta, grano, aberración cromática, nitidez y FXAA.
+- **Luz y MatFX**: sol ×, ambiente ×, color del ambiente, oclusión, densidad de niebla y las
+  escalas globales de MatFX (reflejo, relieve, doble pasada: `render.matfx_env/bump/dual`) y el
+  borde suave del follaje (`render.foliage_soft_edge`).
+- **Timecyc**: elegir la franja (el reloj se para en su hora, así se ve exactamente esa fila),
+  cambiar su hora, añadir una franja en la hora del juego, borrarla, copiar la anterior o
+  restaurarla desde el cielo físico, y editar todos sus colores. Cada color tiene una fila de
+  intensidad (escala los tres canales) y una por canal. Al cerrar el menú el reloj vuelve a correr.
+- **Guardar**: los efectos se escriben en el `engine.ini` cargado cambiando solo esas claves (los
+  comentarios y el resto del archivo se respetan); el timecyc, en `assets/timecyc.dat`. Ambos se
+  copian también al árbol de fuentes (`engine.ini` y `assets/timecyc.dat` de la raíz), porque CMake
+  vuelve a copiar esos archivos a `build/bin` al configurar y pisaría lo guardado.
+  Ojo: las claves guardadas en `engine.ini` mandan sobre lo que fija el estilo (`render.style`).
+- "Descartar cambios" recarga el archivo correspondiente.
+
+## Post-procesado
+- Bloom **moderno**: cadena de 6 mips, downsample de 13 muestras con media de Karis, upsample con filtro tienda.
+- Bloom **clásico**: umbral de brillo a ¼ de resolución + desenfoque gaussiano separable.
+- Blur gaussiano y Kawase, profundidad de campo.
+- Tonemappers: lineal, Reinhard, ACES, Uncharted 2, AgX.
+- Gamma, contraste, saturación y brillo.
+- **YCbCr**: matrices BT.601/709/2020, ganancia/offset de luma, ganancia de croma, desplazamientos Cb/Cr,
+  rango limitado (16–235) y submuestreo de croma 4:2:0.
+- Viñeta, aberración cromática, grano, posterizado, dithering Bayer, contornos por profundidad, FXAA, nitidez.
+- **Filtro de color PS2 / "bloom VC"** (`post.bloom = 3`, por defecto en "Sexta generación"; F3
+  lo alterna con los otros bloom). Imita el resplandor de los sandbox de PS2 de 2002, sin copiar
+  su código: se leyó reVC solo como referencia.
+  - No hay umbral ni desenfoque gaussiano. La imagen, ya en color de pantalla, se suma a sí misma
+    tintada con un color frío y desplazada en diagonal medio píxel cada vez, hasta 2 píxeles de una
+    imagen de 448 líneas.
+  - La suma se hace dos veces, saturando hacia blanco entre una y otra, como un blend aditivo de 8
+    bits repetido. La penumbra toma el tinte, las luces se queman y "chorrean" hacia abajo a la
+    derecha. La saturación tiene hombro (`softSat`: igual hasta 0,75 y luego se acerca a 1 sin
+    cortar). Con el corte duro, un cielo rojizo con el filtro fuerte del amanecer se volvía un plano
+    rojo puro que aparecía y desaparecía según cuánto cielo entraba en pantalla.
+  - Claves: `post.vc_glow` (cantidad, 0,12), `post.vc_tint_r/g/b` y `post.vc_offset` (píxeles).
+    El timecyc puede variar el tinte y la cantidad según la hora.
+- **Trails** (`post.trails`, por defecto en "Sexta generación"; tecla Y). Es la realimentación de
+  la imagen anterior, el "motion blur" de la época, en dos pasadas:
+  - `shaders/trails.frag` guarda una **historia**: la media exponencial de la imagen en el tiempo
+    (una copia en su sitio y otra desplazada en diagonal). El peso se da por frame de 30 Hz
+    (`persistencia ^ (dt · 30)`), así decae igual por segundo a 30, 144 o 400 FPS.
+  - La historia va en RGBA16F y en ping-pong. En 8 bits, con muchos FPS la corrección de cada frame
+    era menor que un nivel y la estela se quedaba pegada (fantasma que no se borraba).
+  - La historia se lee **reproyectada**: cada píxel se lleva, con su profundidad y el movimiento de
+    la cámara, a donde estaba en el frame anterior (`Renderer::updateFrameData`, matriz en doble
+    precisión). Girar o mover la cámara ya no arrastra el paisaje; dejan estela lo que se mueve y
+    las luces. `post.trails_reproject` (1) baja hasta 0 para volver al emborronado de cámara de la
+    época. Un salto de más de 50 m reinicia la estela.
+  - `shaders/trails_comp.frag` suma la estela, que es la diferencia entre historia e imagen,
+    tintada **una sola vez**. Las claras se imponen y las oscuras velan a medias.
+  - Antes, el tinte se aplicaba dentro de la realimentación y se acumulaba cada frame: con el tinte
+    naranja el rojo de una imagen quieta subía ×1,02 a 30 FPS, ×1,18 a 200 y ×1,40 a 369 FPS. El
+    color cambiaba con los FPS y con la escala de render. Ahora una imagen quieta sale idéntica.
+  - Claves: `post.trail_persistence` (0,22), `post.trail_tint_r/g/b` y `post.trails_reproject`
+    (menú Ctrl+M › Efectos › Trails › "Seguir a la cámara").
+- **Gradación lúgubre y fría** (`moodGrade` en `shaders/composite.frag`), activa en los estilos
+  "Sexta generación" y "PS2 clásico". Toma el aire apagado de ICO / Shadow of the Colossus, pero
+  hacia el frío:
+  - la penumbra pierde color, y los colores muy vivos (cielo cobalto, verde lima) se comprimen
+    más que los ya apagados;
+  - *split toning*: sombras azul pizarra, medios tonos gris acero y luces blanco frío;
+  - gamma de medios tonos de 1,2, que oscurece sin hundir las luces;
+  - negros levantados hacia un gris azulado lechoso y luces algo comprimidas.
+  - A eso se suman menos exposición, tinte Cb/Cr frío (antes era cálido), viñeta más fuerte y
+    algo de grano.
+  - Claves en `engine.ini`: `post.mood` (0-1), `post.mood_cool`, `post.mood_fade`,
+    `post.mood_gamma` y `post.mood_desat`.
+
+## Box3D
+Versión v0.1.0 en doble precisión. La física corre a 60 Hz fijos con acumulador, y las transformaciones
+se interpolan para el render. El terreno se convierte en *heightfields* de 64 m a 1 m de resolución,
+generados en hilos alrededor del jugador.
+
+## Active ragdoll
+Sigue la idea de [Godot-Active-Ragdolls](https://github.com/R3X-G1L6AME5H/Godot-Active-Ragdolls):
+un cuerpo totalmente físico de 13 cápsulas cuyos músculos (muelles de las articulaciones esféricas de
+Box3D, con `targetRotation`) persiguen una pose animada, en este caso una animación procedural de
+caminar o correr. Además:
+- Un torque PD mantiene erguidos la pelvis y el torso.
+- Una fuerza de soporte usa un raycast hacia el suelo.
+- Hay control de velocidad horizontal.
+- Un parámetro de fuerza permite quedar flácido, tambalearse tras un golpe y recuperarse poco a poco.
+
+## Limitaciones conocidas
+- No hay pipeline de assets: ni texturas ni modelos importados. Los materiales del terreno son procedurales.
+- El HUD solo usa una fuente bitmap 5x7 en mayúsculas y quita los acentos.
+- La luz de faroles y hogueras es solo emisiva más bloom; aún no hay luces puntuales.
+- Con la ventana sin foco, Windows puede limitar la presentación a la frecuencia del monitor (~60 FPS).
+- No hay resolución dinámica automática ni timestamps de GPU.
+- Las animaciones se generan por código (poses clave). Aún no se importan clips ni hay retargeting.
+- El skinning es de dos huesos por vértice: en flexiones extremas (codo cerrado, rodilla en el
+  salto) la piel se estrecha un poco.
+- Las constelaciones rojas del boceto del cuerpo no están pintadas: con el kimono cerrado no se verían.
+- El estilo gráfico es más caro que el PS2 por la vegetación (copas lisas con más polígonos): en la
+  RX 6600 a 1600×900 en calidad Alta da unos 220–260 FPS de día y unos 300–380 de noche.
