@@ -1,122 +1,324 @@
 #include "render/VolumetricClouds.h"
+#include "rhi/Device.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
 
 namespace hz {
 
 namespace {
 // mismo viento que la capa alta de nubes (shaders/clouds.slang)
-const dvec3 kWindDir = glm::normalize(dvec3(0.94, 0.0, 0.34));
-constexpr float kFadeSeconds = 1.3f;     // subir o bajar de la altura minima: fundido
-constexpr float kFadeBand = 100.0f;      // m antes de maxDistance en los que se funden
-constexpr float kSpawnAhead = 200.0f;    // m por delante del radio a los que nacen los racimos
-constexpr float kClustersPerSecond = 30.0f;
+const dvec2 kWindDir = glm::normalize(dvec2(0.94, 0.34));
+constexpr VkFormat kLowFormat = VK_FORMAT_R16G16B16A16_SFLOAT;  // rgb luz (premultiplicada), a = opacidad
+// red de luz (shaders/vol_clouds.slang: kGridX/Y/Z)
+constexpr u32 kGridX = 160, kGridY = 9, kGridZ = 160;
+constexpr double kWindWrap = 1.0e7;                             // m: la deriva vuelve a 0 (unos 20 dias de juego a 6 m/s)
+
+// --- Ruido del ejemplo de CGL (CLOUDS_COMPUTE_SHADER_SOURCE), en CPU ------------------------------
+// Copyright (c) 2023 Jaysmito Mukherjee, licencia MIT. Worley de shadertoy.com/view/3d3fWN.
+float fractf(float x) { return x - std::floor(x); }
+float glslMod(float x, float y) { return x - y * std::floor(x / y); }
+
+vec3 hash33(vec3 p3) {
+    p3 = vec3(fractf(p3.x * 0.1031f), fractf(p3.y * 0.11369f), fractf(p3.z * 0.13787f));
+    p3 += glm::dot(p3, vec3(p3.y, p3.x, p3.z) + 19.19f);
+    return -1.0f + 2.0f * vec3(fractf((p3.x + p3.y) * p3.z), fractf((p3.x + p3.z) * p3.y), fractf((p3.y + p3.z) * p3.x));
+}
+
+float worley(vec3 p, float scale) {
+    const vec3 q = p * scale;
+    const vec3 cellId = glm::floor(q), fd = q - cellId;
+    float minimal = 1.0f;
+    for (int x = -1; x <= 1; ++x)
+        for (int y = -1; y <= 1; ++y)
+            for (int z = -1; z <= 1; ++z) {
+                const vec3 nb{float(x), float(y), float(z)};
+                const vec3 c = cellId + nb;
+                const vec3 rId = hash33(vec3(glslMod(c.x, scale), glslMod(c.y, scale), glslMod(c.z, scale))) * 0.5f + 0.5f;
+                const vec3 r = nb + rId - fd;
+                minimal = std::min(minimal, glm::dot(r, r));
+            }
+    return std::sqrt(minimal);
+}
+
+// Perlin del ejemplo. Unico cambio: la red se repite cada 'period' celdas, para que la textura
+// no tenga costura al repetirse (en el ejemplo no repite y se nota en el borde del cubo de ruido)
+float perlin(vec3 p, float period) {
+    const vec3 pi = glm::floor(p), pf = p - pi;
+    const vec3 w = pf * pf * (3.0f - 2.0f * pf);
+    auto g = [&](float x, float y, float z) {
+        const vec3 c = pi + vec3(x, y, z);
+        const vec3 h = hash33(vec3(glslMod(c.x, period), glslMod(c.y, period), glslMod(c.z, period)));
+        return glm::dot(pf - vec3(x, y, z), h);
+    };
+    return glm::mix(glm::mix(glm::mix(g(0, 0, 0), g(1, 0, 0), w.x), glm::mix(g(0, 0, 1), g(1, 0, 1), w.x), w.z),
+                    glm::mix(glm::mix(g(0, 1, 0), g(1, 1, 0), w.x), glm::mix(g(0, 1, 1), g(1, 1, 1), w.x), w.z), w.y);
+}
+
+constexpr float kStartingScale = 2.0f;  // noiseStartingScale del ejemplo
+
+vec4 worley3CH(vec3 uv) {
+    const vec3 p = uv * kStartingScale;
+    const float w0 = 1.0f - worley(p, 4.0f), w1 = 1.0f - worley(p, 8.0f), w2 = 1.0f - worley(p, 16.0f), w3 = 1.0f - worley(p, 32.0f);
+    return vec4(w0 * 0.625f + w1 * 0.25f + w2 * 0.125f, w1 * 0.625f + w2 * 0.25f + w3 * 0.125f, w2 * 0.75f + w3 * 0.25f, w0);
+}
+
+u8 toUnorm(float v) { return u8(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f); }
+
+// gen3d128 (forma): r = Perlin + fbm0 (se guarda /2: llega a ~2), g b a = fbm0 fbm1 fbm2
+// gen3d32  (detalle, 64^3 como en el ejemplo): fbm0 fbm1 fbm2 w0
+std::vector<u8> makeNoise(u32 n, bool shape) {
+    std::vector<u8> out(size_t(n) * n * n * 4);
+    auto rows = [&](u32 z0, u32 z1) {
+        for (u32 z = z0; z < z1; ++z)
+            for (u32 y = 0; y < n; ++y)
+                for (u32 x = 0; x < n; ++x) {
+                    const vec3 uv = vec3(float(x), float(y), float(z)) / float(n);
+                    vec4 c = worley3CH(uv);
+                    if (shape) {
+                        c = vec4(perlin(uv * kStartingScale, kStartingScale) * 0.5f + 0.5f + c.x, c.x, c.y, c.z);
+                        c.x *= 0.5f;
+                    }
+                    u8* o = &out[((size_t(z) * n + y) * n + x) * 4];
+                    o[0] = toUnorm(c.x), o[1] = toUnorm(c.y), o[2] = toUnorm(c.z), o[3] = toUnorm(c.w);
+                }
+    };
+    const u32 threads = std::clamp(std::thread::hardware_concurrency(), 1u, 32u);
+    std::vector<std::thread> pool;
+    for (u32 t = 0; t < threads; ++t) pool.emplace_back(rows, n * t / threads, n * (t + 1) / threads);
+    for (auto& th : pool) th.join();
+    return out;
+}
 }  // namespace
 
-void VolumetricClouds::spawnPuff(Slot& slot, const dvec3& at, float scale, const GroundFn& ground) {
-    // cada nube: ancho y fondo entre 20 y 100 veces la escala del racimo, alto entre 20 y 40
-    const vec3 size(rnd(20.0f * scale, 100.0f * scale), rnd(20.0f * scale, 40.0f * scale), rnd(20.0f * scale, 100.0f * scale));
-    // no se siembran dentro del monte: la textura cortada por el terreno se veria como un cartel
-    if (ground && at.y - size.y * 0.25 < ground(at.x, at.z)) return;
-    slot.used = true;
-    slot.justCreated = true;
-    slot.pos = at;
-    slot.size = size;
-    slot.alpha = rnd(36.0f, 128.0f) / 255.0f;
-    slot.seed = rnd(0.0f, 1.0f);
+void VolumetricClouds::createNoiseTextures() {
+    auto make = [&](u32 n, bool shape, const char* name) {
+        const std::vector<u8> data = makeNoise(n, shape);
+        ImageDesc d{VK_FORMAT_R8G8B8A8_UNORM, n, n, 1, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+        d.depth = n;
+        Image img = createImage(*m_device, d, name);
+        Buffer staging = createBuffer(*m_device, data.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, MemoryUsage::CpuToGpu, "CloudNoiseStaging");
+        std::memcpy(staging.mapped, data.data(), data.size());
+        m_device->immediateSubmit([&](VkCommandBuffer cmd) {
+            imageBarrier(cmd, img.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                         VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkBufferImageCopy r{};
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.imageExtent = {n, n, n};
+            vkCmdCopyBufferToImage(cmd, staging.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+            imageBarrier(cmd, img.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        });
+        destroyBuffer(*m_device, staging);
+        return img;
+    };
+    m_shapeNoise = make(128, true, "CloudShapeNoise");
+    m_detailNoise = make(64, false, "CloudDetailNoise");
 }
 
-void VolumetricClouds::spawnCluster(dvec3 at, const VolumetricCloudSettings& s, const GroundFn& ground) {
-    (void)s;
-    // racimo de 5 nubes encadenadas: cada una a unos metros de la anterior, todas de la misma escala
-    const float scale = rnd(1.0f, 5.0f);
-    const float step = 3.0f * scale;
-    for (int i = 0; i < 5; ++i) {
-        Slot* free = nullptr;
-        for (Slot& sl : m_slots)
-            if (!sl.used) { free = &sl; break; }
-        if (!free) return;
-        at += dvec3(rnd(-step, step), rnd(-step, step), rnd(-step, step));
-        spawnPuff(*free, at, scale, ground);
-    }
+void VolumetricClouds::init(Device& device, RenderPassCache& passes, VkFormat hdrFormat, VkDescriptorSetLayout sceneSetLayout,
+                            VkPipelineCache cache) {
+    m_device = &device;
+    m_hdrFormat = hdrFormat;
+    m_setLayout = DescriptorLayoutBuilder()
+                      .add(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT)  // profundidad de la escena
+                      .add(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT)  // nubes a baja resolucion
+                      .add(2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT)  // ruido de forma (3D)
+                      .add(3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT)  // ruido de detalle (3D)
+                      .add(4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT)  // red de luz
+                      .build(device);
+    m_layout = createPipelineLayout(device, {sceneSetLayout, m_setLayout}, sizeof(vec4) * 8, VK_SHADER_STAGE_FRAGMENT_BIT);
+
+    RenderPassKey k;
+    k.color = kLowFormat;
+    k.colorLoad = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    m_lowPass = passes.get(k);
+    k.color = hdrFormat;
+    k.colorLoad = VK_ATTACHMENT_LOAD_OP_LOAD;
+    m_hdrLoadPass = passes.get(k);
+
+    m_point = createSampler(device, VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    m_linear = createSampler(device, VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    m_repeat = createSampler(device, VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_REPEAT);
+    createNoiseTextures();
+
+    VkShaderModule vs = loadShaderModule(device, "shaders/fullscreen.vert.spv");
+    auto make = [&](const char* frag, VkRenderPass rp, BlendMode blend) {
+        VkShaderModule fs = loadShaderModule(device, std::string("shaders/") + frag);
+        GraphicsPipelineDesc d;
+        d.vertex = vs;
+        d.fragment = fs;
+        d.layout = m_layout;
+        d.renderPass = rp;
+        d.cull = VK_CULL_MODE_NONE;
+        d.depthTest = false;
+        d.depthWrite = false;
+        d.blend = blend;
+        VkPipeline p = createGraphicsPipeline(device, d, cache);
+        vkDestroyShaderModule(device.handle(), fs, nullptr);
+        return p;
+    };
+    createLightGrid(passes);
+    m_gridPipe = make("vol_clouds_grid.frag.spv", m_gridPass, BlendMode::None);
+    m_march = make("vol_clouds.frag.spv", m_lowPass, BlendMode::None);
+    m_composite = make("vol_clouds_comp.frag.spv", m_hdrLoadPass, BlendMode::Alpha);
+    vkDestroyShaderModule(device.handle(), vs, nullptr);
+    m_pool.init(device, 4);
 }
 
-void VolumetricClouds::fillAround(const dvec3& cam, const VolumetricCloudSettings& s, const GroundFn& ground) {
-    // llegada (despegue, teletransporte): el cielo se llena de golpe alrededor, no solo por delante
-    const float d = s.maxDistance;
-    for (Slot& sl : m_slots) {
-        sl.used = false;
-        const dvec3 at = cam + dvec3(rnd(-d, d), rnd(-d * 0.25f, d * 0.25f), rnd(-d, d));
-        spawnPuff(sl, at, rnd(1.0f, 5.0f), ground);
-    }
+void VolumetricClouds::createLightGrid(RenderPassCache& passes) {
+    RenderPassKey k;
+    k.color = VK_FORMAT_R16_SFLOAT;
+    k.colorLoad = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    m_gridPass = passes.get(k);
+    m_grid = createImage(*m_device, {VK_FORMAT_R16_SFLOAT, kGridX * kGridY, kGridZ, 1, 1,
+                                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT},
+                         "CloudLightGrid");
+    m_device->immediateSubmit([&](VkCommandBuffer cmd) {
+        imageBarrier(cmd, m_grid.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
+                     VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    });
+    VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    fi.renderPass = m_gridPass;
+    fi.attachmentCount = 1;
+    fi.pAttachments = &m_grid.view;
+    fi.width = kGridX * kGridY;
+    fi.height = kGridZ;
+    fi.layers = 1;
+    VK_CHECK(vkCreateFramebuffer(m_device->handle(), &fi, nullptr, &m_gridFb));
 }
 
-void VolumetricClouds::update(const dvec3& cam, const vec3& forward, float dt, const VolumetricCloudSettings& s,
-                              const GroundFn& ground) {
-    m_visible.clear();
-    const size_t count = size_t(std::clamp(s.density, 0.0f, 4.0f) * 180.0f + 0.5f);
-    if (!s.enabled || count == 0) {
-        m_slots.clear();
-        m_hasLast = false;
-        return;
-    }
-    if (m_slots.size() != count) {
-        m_slots.assign(count, Slot{});
-        m_hasLast = false;
-    }
-    dt = std::clamp(dt, 0.0f, 0.25f);
+void VolumetricClouds::destroyTargets() {
+    if (!m_device) return;
+    VkDevice d = m_device->handle();
+    if (m_lowFb) vkDestroyFramebuffer(d, m_lowFb, nullptr);
+    if (m_hdrFb) vkDestroyFramebuffer(d, m_hdrFb, nullptr);
+    m_lowFb = m_hdrFb = VK_NULL_HANDLE;
+    destroyImage(*m_device, m_low);
+    m_pool.reset();
+    m_set = VK_NULL_HANDLE;
+}
 
-    // por debajo de la altura minima se desvanecen; ocultas del todo, la simulacion se para
-    if (cam.y < s.minAltitude) {
-        m_fader = std::min(1.0f, m_fader + dt / kFadeSeconds);
-        if (m_fader >= 1.0f) {
-            m_hasLast = false;
-            return;
+void VolumetricClouds::resize(u32 w, u32 h, int divisor, VkImageView hdrView, VkImageView depthView) {
+    destroyTargets();
+    m_divisor = divisor <= 2 ? 2 : 4;
+    m_w = w;
+    m_h = h;
+    m_lowW = std::max(1u, (w + u32(m_divisor) - 1) / u32(m_divisor));
+    m_lowH = std::max(1u, (h + u32(m_divisor) - 1) / u32(m_divisor));
+    m_low = createImage(*m_device, {kLowFormat, m_lowW, m_lowH, 1, 1, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT},
+                        "VolClouds");
+    m_device->immediateSubmit([&](VkCommandBuffer cmd) {
+        imageBarrier(cmd, m_low.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
+                     VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    });
+    VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    fi.renderPass = m_lowPass;
+    fi.attachmentCount = 1;
+    fi.pAttachments = &m_low.view;
+    fi.width = m_lowW;
+    fi.height = m_lowH;
+    fi.layers = 1;
+    VK_CHECK(vkCreateFramebuffer(m_device->handle(), &fi, nullptr, &m_lowFb));
+    fi.renderPass = m_hdrLoadPass;
+    fi.pAttachments = &hdrView;
+    fi.width = w;
+    fi.height = h;
+    VK_CHECK(vkCreateFramebuffer(m_device->handle(), &fi, nullptr, &m_hdrFb));
+
+    m_set = m_pool.allocate(m_setLayout);
+    DescriptorWriter()
+        .image(0, depthView, m_point, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+        .image(1, m_low.view, m_linear, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        .image(2, m_shapeNoise.view, m_repeat, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        .image(3, m_detailNoise.view, m_repeat, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        .image(4, m_grid.view, m_point, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        .update(*m_device, m_set);
+}
+
+void VolumetricClouds::record(VkCommandBuffer cmd, VkDescriptorSet sceneSet, const VolumetricCloudSettings& s, float time,
+                              dvec3 cameraPos, vec3 lightDir) {
+    const float dt = m_prevTime < 0.0f ? 0.0f : std::clamp(time - m_prevTime, 0.0f, 0.25f);
+    m_prevTime = time;
+    m_windOffset = glm::mod(m_windOffset + kWindDir * double(s.wind * dt), dvec2(kWindWrap));
+    if (!s.enabled || !m_lowFb) return;
+
+    const float base = s.base, top = std::max(s.top, s.base + 50.0f);
+    const float unit = (top - base) / 6.0f;  // m por unidad del ejemplo (su caja mide 6 de alto)
+    // Red de luz fija en la nube (posicion + deriva): sus vertices viajan con la nube y su luz no
+    // "nada" al moverse. Se centra en la camara a saltos de una celda.
+    const double gridStep = double(std::max(s.lightGrid, 20.0f)) / double(unit);
+    const dvec2 camCloud = dvec2(cameraPos.x, cameraPos.z) / double(unit) + m_windOffset / double(unit);
+    const dvec2 gridOrigin = (glm::floor(camCloud / gridStep) - dvec2(double(kGridX - 1) * 0.5, double(kGridZ - 1) * 0.5)) * gridStep;
+    const vec4 push[8] = {
+        vec4(base, top, unit, std::max(s.maxDistance, 500.0f)),
+        vec4(std::max(s.scale, 0.01f), s.threshold, std::max(s.density, 0.0f), std::max(s.heightFactor, 0.01f)),
+        vec4(std::max(s.detailScale, 0.01f), std::max(s.absorbCloud, 0.0f), std::max(s.absorbSun, 0.0f), std::max(s.ambient, 0.0f)),
+        vec4(float(m_windOffset.x / unit), float(m_windOffset.y / unit), std::clamp(std::round(s.steps), 4.0f, 256.0f),
+             std::clamp(std::round(s.lightSteps), 1.0f, 64.0f)),
+        vec4(float(m_lowW), float(m_lowH), 1.0f / float(m_lowW), 1.0f / float(m_lowH)),
+        // u_phaseParams: el ejemplo trae (1,1,1,1), que con g = 1 anula la Henyey-Greenstein (fase
+        // = 1); se usan los valores del metodo original de Lague: g delante, g detras, base, peso
+        vec4(0.83f, 0.3f, 0.8f, 0.15f),
+        vec4(float(gridOrigin.x - m_windOffset.x / double(unit)), float(gridOrigin.y - m_windOffset.y / double(unit)), float(gridStep),
+             s.vertexLight ? 1.0f : 0.0f),
+        vec4(std::max(s.brightness, 0.0f), 0.0f, 0.0f, 0.0f),
+    };
+    auto pass = [&](VkRenderPass rp, VkFramebuffer fb, u32 w, u32 h, VkPipeline pipe) {
+        VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        bi.renderPass = rp;
+        bi.framebuffer = fb;
+        bi.renderArea = {{0, 0}, {w, h}};
+        vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
+        VkViewport vp{0, 0, float(w), float(h), 0, 1};
+        VkRect2D sc{{0, 0}, {w, h}};
+        vkCmdSetViewport(cmd, 0, 1, &vp);
+        vkCmdSetScissor(cmd, 0, 1, &sc);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        VkDescriptorSet sets[2] = {sceneSet, m_set};
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_layout, 0, 2, sets, 0, nullptr);
+        vkCmdPushConstants(cmd, m_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), push);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdEndRenderPass(cmd);
+    };
+    if (s.vertexLight) {
+        const std::array<float, 11> params = {base, top, s.scale, s.threshold, s.density, s.heightFactor, s.detailScale,
+                                               s.absorbSun, std::round(s.lightSteps), s.lightGrid, 0.0f};
+        const bool dirty = gridOrigin != m_gridOrigin || params != m_gridParams || glm::dot(lightDir, m_gridLightDir) < 0.99999f;
+        if (dirty) {
+            pass(m_gridPass, m_gridFb, kGridX * kGridY, kGridZ, m_gridPipe);
+            m_gridOrigin = gridOrigin;
+            m_gridParams = params;
+            m_gridLightDir = lightDir;
         }
     } else {
-        m_fader = std::max(0.0f, m_fader - dt / kFadeSeconds);
+        m_gridOrigin = dvec2(1e30);  // al volver a activarla se rehace
     }
+    pass(m_lowPass, m_lowFb, m_lowW, m_lowH, m_march);
+    pass(m_hdrLoadPass, m_hdrFb, m_w, m_h, m_composite);
+}
 
-    const float maxDist = std::max(150.0f, s.maxDistance);
-    const float fadeBegin = maxDist - kFadeBand;
-    const float spawnDist = maxDist + kSpawnAhead;
-
-    if (!m_hasLast || glm::length(cam - m_lastCam) > maxDist) fillAround(cam, s, ground);
-    const bool moved = m_hasLast && glm::length(cam - m_lastCam) > 1e-4;
-    m_lastCam = cam;
-    m_hasLast = true;
-
-    // con la camara en marcha nacen racimos por delante, un poco mas alla del radio visible, y se
-    // funden al acercarse; quieta, no nace ninguno (las que hay siguen derivando)
-    if (moved) {
-        m_spawnAcc = std::min(m_spawnAcc + dt * kClustersPerSecond, 4.0f);
-        const dvec3 f = glm::normalize(dvec3(forward));
-        while (m_spawnAcc >= 1.0f) {
-            m_spawnAcc -= 1.0f;
-            spawnCluster(cam + f * double(spawnDist) + dvec3(rnd(-200.0f, 200.0f), rnd(-50.0f, 50.0f), rnd(-200.0f, 200.0f)), s,
-                         ground);
-        }
-    } else {
-        m_spawnAcc = 0.0f;
-    }
-
-    const dvec3 drift = kWindDir * double(s.wind * dt);
-    for (Slot& sl : m_slots) {
-        if (!sl.used) continue;
-        sl.pos += drift;
-        const float dist = float(glm::length(sl.pos - cam));
-        if (!sl.justCreated && dist > maxDist) {
-            sl.used = false;
-            continue;
-        }
-        if (dist <= maxDist || dist >= spawnDist) sl.justCreated = false;
-        if (dist > maxDist) continue;
-        float a = sl.alpha * (1.0f - m_fader);
-        if (dist > fadeBegin) a *= (maxDist - dist) / kFadeBand;
-        if (a <= 0.002f) continue;
-        m_visible.push_back({vec3(sl.pos - cam), sl.size, a, sl.seed});
-    }
-    // de lejos a cerca: se mezclan sin escribir profundidad
-    std::sort(m_visible.begin(), m_visible.end(),
-              [](const Puff& a, const Puff& b) { return glm::dot(a.rel, a.rel) > glm::dot(b.rel, b.rel); });
+void VolumetricClouds::shutdown() {
+    if (!m_device) return;
+    VkDevice d = m_device->handle();
+    destroyTargets();
+    m_pool.destroy();
+    if (m_gridFb) vkDestroyFramebuffer(d, m_gridFb, nullptr);
+    destroyImage(*m_device, m_grid);
+    for (VkPipeline p : {m_march, m_composite, m_gridPipe})
+        if (p) vkDestroyPipeline(d, p, nullptr);
+    vkDestroyPipelineLayout(d, m_layout, nullptr);
+    vkDestroyDescriptorSetLayout(d, m_setLayout, nullptr);
+    vkDestroySampler(d, m_point, nullptr);
+    vkDestroySampler(d, m_linear, nullptr);
+    vkDestroySampler(d, m_repeat, nullptr);
+    destroyImage(*m_device, m_shapeNoise);
+    destroyImage(*m_device, m_detailNoise);
+    m_device = nullptr;
 }
 
 }  // namespace hz

@@ -1,8 +1,23 @@
 #include "TimeCycle.h"
+#include "core/Log.h"
 #include <algorithm>
-#include <cstdio>
+#include <cctype>
 #include <fstream>
 #include <sstream>
+#include <glaze/json.hpp>
+
+// Reflexion de glaze: los vec3 van como [r, g, b]; TimeCycleKey y PaintedSky son agregados y glaze
+// toma los nombres de sus campos tal cual (hour, sun, ambientSky, ..., sky.top, ...).
+template <>
+struct glz::meta<glm::vec3> {
+    using T = glm::vec3;
+    static constexpr auto value = glz::array(&T::x, &T::y, &T::z);
+};
+template <>
+struct glz::meta<hz::TimeCycle> {
+    using T = hz::TimeCycle;
+    static constexpr auto value = glz::object("enabled", &T::enabled, "keys", &T::keys);
+};
 
 namespace hz {
 
@@ -47,6 +62,8 @@ void forEachValue(TimeCycleKey& k, F&& f) {
     for (int c = 0; c < 3; ++c) f(k.filterTint[c]);
     f(k.filterAmount);
     f(k.trails);
+    for (vec3* v : {&k.water.deep, &k.water.tint, &k.water.reflection})
+        for (int c = 0; c < 3; ++c) f((*v)[c]);
 }
 } // namespace
 
@@ -54,7 +71,65 @@ void TimeCycle::sort() {
     std::sort(keys.begin(), keys.end(), [](const TimeCycleKey& a, const TimeCycleKey& b) { return a.hour < b.hour; });
 }
 
+namespace {
+// Escritura legible: indentado de 2 y cada color [r, g, b] en una sola linea
+struct WriteOpts : glz::opts {
+    uint8_t indentation_width = 2;
+    bool new_lines_in_arrays = false;
+};
+constexpr WriteOpts kWriteOpts = [] {
+    WriteOpts o{};
+    o.prettify = true;
+    return o;
+}();
+// Lectura: admite comentarios (JSONC) y rechaza claves desconocidas (una errata no pasa en silencio)
+constexpr glz::opts kReadOpts{.comments = true};
+
+bool endsWith(const std::string& s, const char* suffix) {
+    const size_t n = std::char_traits<char>::length(suffix);
+    return s.size() >= n && std::equal(s.end() - std::ptrdiff_t(n), s.end(), suffix, [](char a, char b) {
+        return std::tolower(static_cast<unsigned char>(a)) == b;
+    });
+}
+} // namespace
+
 bool TimeCycle::load(const std::string& path) {
+    if (!endsWith(path, ".json")) return loadLegacyDat(path);
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    std::string buffer((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    TimeCycle loaded;
+    if (const auto ec = glz::read<kReadOpts>(loaded, buffer)) {
+        HZ_ERROR("Timecyc: %s no se pudo leer:\n%s", path.c_str(), glz::format_error(ec, buffer).c_str());
+        return false;
+    }
+    if (loaded.keys.empty()) {
+        HZ_ERROR("Timecyc: %s no tiene franjas", path.c_str());
+        return false;
+    }
+    for (TimeCycleKey& k : loaded.keys) k.hour = std::fmod(std::fmod(k.hour, 24.0f) + 24.0f, 24.0f);
+    keys = std::move(loaded.keys);
+    enabled = loaded.enabled;
+    sort();
+    return true;
+}
+
+bool TimeCycle::save(const std::string& path) const {
+    std::string buffer;
+    if (const auto ec = glz::write<kWriteOpts>(*this, buffer)) {
+        HZ_ERROR("Timecyc: no se pudo serializar (%s)", glz::format_error(ec, buffer).c_str());
+        return false;
+    }
+    buffer += '\n';
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    f.write(buffer.data(), std::streamsize(buffer.size()));
+    return bool(f);
+}
+
+// Formato anterior (timecyc.dat): una linea de kFloatsPerKey numeros por franja. Solo se lee, para
+// migrar archivos viejos a JSON.
+bool TimeCycle::loadLegacyDat(const std::string& path) {
     std::ifstream f(path);
     if (!f) return false;
     std::vector<TimeCycleKey> loaded;
@@ -71,10 +146,13 @@ bool TimeCycle::load(const std::string& path) {
         std::vector<float> v;
         float x;
         while (ss >> x) v.push_back(x);
-        if (int(v.size()) != kFloatsPerKey) continue;
+        if (int(v.size()) != kFloatsPerKey && int(v.size()) != kFloatsWithoutWater) continue;
         TimeCycleKey k;
         size_t i = 0;
-        forEachValue(k, [&](float& dst) { dst = v[i++]; });
+        forEachValue(k, [&](float& dst) {
+            if (i < v.size()) dst = v[i];
+            ++i;
+        });
         k.hour = std::fmod(std::fmod(k.hour, 24.0f) + 24.0f, 24.0f);
         loaded.push_back(k);
     }
@@ -82,34 +160,6 @@ bool TimeCycle::load(const std::string& path) {
     keys = std::move(loaded);
     enabled = en;
     sort();
-    return true;
-}
-
-bool TimeCycle::save(const std::string& path) const {
-    std::ofstream f(path);
-    if (!f) return false;
-    f << "# Angelical Engine - ciclo de tiempo (timecyc). Una linea por franja horaria; entre franjas se\n"
-         "# interpola linealmente. Se edita en el juego con Ctrl+M (pagina Timecyc).\n"
-         "# Columnas:\n"
-         "#  hora | sol (luz directa, lineal HDR) r g b | ambiente cielo r g b | ambiente suelo r g b |\n"
-         "#  niebla r g b | exposicion | densidad de niebla (x) |\n"
-         "#  cielo arriba r g b | cielo medio | horizonte | banda | nube con luz | nube en sombra (sRGB 0-1) |\n"
-         "#  filtro de color r g b | cantidad de filtro (x post.vc_glow) | trails (x post.trail_persistence)\n";
-    f << "enabled = " << (enabled ? 1 : 0) << "\n";
-    for (TimeCycleKey k : keys) {
-        bool first = true;
-        int col = 0;
-        forEachValue(k, [&](float& v) {
-            char buf[32];
-            std::snprintf(buf, sizeof(buf), first ? "%5.2f" : " %.4g", v);
-            f << buf;
-            // separadores visuales entre grupos
-            ++col;
-            if (col == 1 || col == 13 || col == 15 || col == 33) f << " ";
-            first = false;
-        });
-        f << "\n";
-    }
     return true;
 }
 

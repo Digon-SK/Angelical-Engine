@@ -55,7 +55,6 @@ void RenderSettings::applyStyle(VisualStyle st) {
         fixedInternalHeight = 0;
         lighting = LightingMode::PerPixel;
         p.bloom = BloomMode::Modern;
-        p.tonemapper = Tonemapper::ACES;
         p.fxaa = true;
         p.saturation = 1.05f;
         p.contrast = 1.0f;
@@ -78,7 +77,6 @@ void RenderSettings::applyStyle(VisualStyle st) {
         p.bloomThreshold = 1.0f;
         p.bloomLegacyIntensity = 0.55f;
         p.bloomLegacyPasses = 2;
-        p.tonemapper = Tonemapper::Reinhard;
         p.exposureBias = stylized ? 0.35f : 0.2f;
         p.fxaa = false;
         p.saturation = stylized ? 1.15f : 0.98f;
@@ -104,7 +102,6 @@ void RenderSettings::applyStyle(VisualStyle st) {
         p.outlines = true;
         p.outlineThickness = 1.4f;
         p.bloom = BloomMode::Off;
-        p.tonemapper = Tonemapper::None;
         p.exposureBias = 0.0f;
         p.fxaa = true;
         p.saturation = 1.0f;
@@ -126,25 +123,27 @@ void RenderSettings::applyStyle(VisualStyle st) {
         fixedInternalHeight = 0;
         lighting = LightingMode::VertexEmulated;
         rimStrength = 0.0f;
-        // Resplandor de la epoca: filtro de color sin umbral (tinte frio) + trails
-        p.bloom = BloomMode::ColourFilter;
+        // Imagen de ICO (ver PostSettings::icoDiffusion): difusion + ganancia por canal en color de
+        // pantalla y el fotograma anterior arrastrado (su "Feedback Effect", peso 32/128)
+        p.bloom = BloomMode::Ico;
         p.vcGlow = 0.12f;
         p.trails = true;
-        p.trailPersistence = 0.22f;
+        p.trailPersistence = 0.25f;
+        p.trailTint[0] = p.trailTint[1] = p.trailTint[2] = 1.0f;
         p.bloomThreshold = 0.85f;
         p.bloomLegacyIntensity = 0.65f;
         p.bloomLegacyPasses = 3;
-        p.tonemapper = Tonemapper::Reinhard;
         p.exposureBias = 0.15f;
         p.fxaa = false;
-        p.saturation = 0.95f;   // la gradacion fria ya resta color
-        p.contrast = 1.08f;
-        p.ycbcrGrading = true;
-        p.crOffset = -0.004f;  // tinte frio (antes calido)
-        p.cbOffset = 0.008f;
-        p.mood = 1.0f;          // gradacion lugubre y fria
-        p.vignette = 0.32f;
-        p.filmGrain = 0.014f;
+        // ICO no toca saturacion, contraste ni gamma: lo lavado sale de la difusion y del recorte
+        p.saturation = 1.0f;
+        p.contrast = 1.0f;
+        p.ycbcrGrading = false;
+        p.crOffset = 0.0f;
+        p.cbOffset = 0.0f;
+        p.mood = 0.0f;
+        p.vignette = 0.0f;
+        p.filmGrain = 0.0f;
         p.dithering = true;
         fogDensity = 0.00036f;      // niebla de distancia marcada: el paisaje se funde con el horizonte pintado
         fogHeightFalloff = 0.0016f;
@@ -213,17 +212,40 @@ void RenderSettings::load(const Config& c) {
     maxTerrainNodes = c.getInt("render.max_terrain_nodes", maxTerrainNodes);
     clouds = c.getBool("render.clouds", clouds);
     volClouds.enabled = c.getBool("render.vol_clouds", volClouds.enabled);
-    volClouds.density = std::clamp(c.getFloat("render.vol_cloud_density", volClouds.density), 0.0f, 4.0f);
-    volClouds.maxDistance = std::clamp(c.getFloat("render.vol_cloud_distance", volClouds.maxDistance), 150.0f, 5000.0f);
-    volClouds.minAltitude = c.getFloat("render.vol_cloud_altitude", volClouds.minAltitude);
+    volClouds.base = c.getFloat("render.vol_cloud_base", volClouds.base);
+    volClouds.top = std::max(volClouds.base + 50.0f, c.getFloat("render.vol_cloud_top", volClouds.top));
+    volClouds.scale = std::clamp(c.getFloat("render.vol_cloud_scale", volClouds.scale), 0.01f, 20.0f);
+    volClouds.threshold = c.getFloat("render.vol_cloud_threshold", volClouds.threshold);
+    volClouds.density = std::clamp(c.getFloat("render.vol_cloud_density", volClouds.density), 0.0f, 1000.0f);
+    volClouds.heightFactor = std::clamp(c.getFloat("render.vol_cloud_height_factor", volClouds.heightFactor), 0.01f, 20.0f);
+    volClouds.detailScale = std::clamp(c.getFloat("render.vol_cloud_detail_scale", volClouds.detailScale), 0.01f, 20.0f);
+    volClouds.absorbCloud = std::max(0.0f, c.getFloat("render.vol_cloud_absorb_cloud", volClouds.absorbCloud));
+    volClouds.absorbSun = std::max(0.0f, c.getFloat("render.vol_cloud_absorb_sun", volClouds.absorbSun));
+    volClouds.steps = std::clamp(c.getFloat("render.vol_cloud_steps", volClouds.steps), 4.0f, 256.0f);
+    volClouds.lightSteps = std::clamp(c.getFloat("render.vol_cloud_light_steps", volClouds.lightSteps), 1.0f, 64.0f);
+    volClouds.vertexLight = c.getBool("render.vol_cloud_vertex_light", volClouds.vertexLight);
+    volClouds.lightGrid = std::clamp(c.getFloat("render.vol_cloud_light_grid", volClouds.lightGrid), 20.0f, 2000.0f);
+    volClouds.brightness = std::max(0.0f, c.getFloat("render.vol_cloud_brightness", volClouds.brightness));
+    volClouds.ambient = std::max(0.0f, c.getFloat("render.vol_cloud_ambient", volClouds.ambient));
+    volClouds.maxDistance = std::clamp(c.getFloat("render.vol_cloud_distance", volClouds.maxDistance), 500.0f, 60000.0f);
     volClouds.wind = c.getFloat("render.vol_cloud_wind", volClouds.wind);
+    volClouds.halfResolution = c.getBool("render.vol_cloud_half_res", volClouds.halfResolution);
     water = c.getBool("render.water", water);
+    waterReflections = c.getBool("render.water_reflections", waterReflections);
+    waterReflectionScale = c.getFloat("render.water_reflection_scale", waterReflectionScale);
 
     post.bloom = BloomMode(std::clamp(c.getInt("post.bloom", int(post.bloom)), 0, int(BloomMode::Count) - 1));
     post.vcGlow = c.getFloat("post.vc_glow", post.vcGlow);
     post.vcTint[0] = c.getFloat("post.vc_tint_r", post.vcTint[0]);
     post.vcTint[1] = c.getFloat("post.vc_tint_g", post.vcTint[1]);
     post.vcTint[2] = c.getFloat("post.vc_tint_b", post.vcTint[2]);
+    post.icoDiffusion = c.getFloat("post.ico_diffusion", post.icoDiffusion);
+    post.icoTint[0] = c.getFloat("post.ico_tint_r", post.icoTint[0]);
+    post.icoTint[1] = c.getFloat("post.ico_tint_g", post.icoTint[1]);
+    post.icoTint[2] = c.getFloat("post.ico_tint_b", post.icoTint[2]);
+    post.icoGain[0] = c.getFloat("post.ico_gain_r", post.icoGain[0]);
+    post.icoGain[1] = c.getFloat("post.ico_gain_g", post.icoGain[1]);
+    post.icoGain[2] = c.getFloat("post.ico_gain_b", post.icoGain[2]);
     post.vcOffset = c.getFloat("post.vc_offset", post.vcOffset);
     post.trails = c.getBool("post.trails", post.trails);
     post.trailPersistence = c.getFloat("post.trail_persistence", post.trailPersistence);
@@ -235,7 +257,6 @@ void RenderSettings::load(const Config& c) {
     post.brightness = c.getFloat("post.brightness", post.brightness);
     post.bloomIntensity = c.getFloat("post.bloom_intensity", post.bloomIntensity);
     post.bloomThreshold = c.getFloat("post.bloom_threshold", post.bloomThreshold);
-    post.tonemapper = Tonemapper(std::clamp(c.getInt("post.tonemapper", int(post.tonemapper)), 0, int(Tonemapper::Count) - 1));
     post.gamma = c.getFloat("post.gamma", post.gamma);
     post.contrast = c.getFloat("post.contrast", post.contrast);
     post.saturation = c.getFloat("post.saturation", post.saturation);
@@ -271,7 +292,6 @@ void RenderSettings::save(Config& c) const {
     c.set("render.vsync", vsync ? "true" : "false");
     c.set("render.render_scale", std::to_string(renderScale));
     c.set("post.bloom", std::to_string(int(post.bloom)));
-    c.set("post.tonemapper", std::to_string(int(post.tonemapper)));
     c.set("post.gamma", std::to_string(post.gamma));
 }
 
@@ -281,11 +301,7 @@ const char* toString(LightingMode m) {
 }
 const char* toString(BloomMode m) {
     static const char* n[] = {"Bloom apagado", "Bloom clasico (umbral+gauss)", "Bloom moderno (cadena de mips)",
-                              "Filtro de color PS2 (bloom VC)"};
-    return n[int(m)];
-}
-const char* toString(Tonemapper m) {
-    static const char* n[] = {"Lineal", "Reinhard", "ACES", "Uncharted 2", "AgX"};
+                              "Filtro de color PS2 (bloom VC)", "ICO (difusion + ganancia)"};
     return n[int(m)];
 }
 const char* toString(VisualStyle s) {

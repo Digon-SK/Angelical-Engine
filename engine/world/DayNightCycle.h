@@ -25,6 +25,7 @@ struct SkyState {
     float filterAmount = 1.0f;          // multiplica post.vc_glow
     float trailsAmount = 1.0f;          // multiplica post.trail_persistence
     float fogDensity = 1.0f;            // multiplica render.fog_density
+    WaterColors water;                  // color del agua
 };
 
 // Ciclo dia/noche con posicion solar astronomica (latitud + dia del ano), luna con fases

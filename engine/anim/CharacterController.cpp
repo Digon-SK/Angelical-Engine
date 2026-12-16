@@ -78,16 +78,27 @@ void CharacterController::move(PhysicsWorld& physics, const TerrainGenerator& te
         if (physics.raycast(position + dvec3(0.0, up, 0.0), vec3(0, -1, 0), reach, hit, kWorldMask) && hit.normal.y > 0.45f)
             ground = std::max(ground, float(hit.point.y));
     }
+    // agua honda: el fondo queda por debajo de donde flotan los pies (con histeresis para salir)
+    const bool swimZone = floatLevel > float(ground) + (floating ? -floatExit : 0.0f);
     m_vy -= gravity * dt;
+    if (swimZone && position.y < double(floatLevel) + 0.05) {
+        // empuje: anula la gravedad a la altura de flotacion y crece al hundirse (una zambullida baja y vuelve);
+        // el agua frena el movimiento vertical
+        const float sub = float(double(floatLevel) - position.y);
+        m_vy += gravity * glm::clamp(1.0f + sub * 1.8f, 0.0f, 4.0f) * dt;
+        m_vy *= std::exp(-dt * 4.5f);
+    }
     double y = position.y + double(m_vy * dt);
-    const bool canSnap = grounded && m_vy <= 0.0f && double(ground) > position.y - 0.45;
+    const bool canSnap = !swimZone && grounded && m_vy <= 0.0f && double(ground) > position.y - 0.45;
     if (y <= double(ground) || canSnap) {
         position.y = ground;
         m_vy = 0.0f;
         grounded = true;
+        floating = false;
     } else {
         position.y = y;
         grounded = false;
+        floating = swimZone && y < double(floatLevel) + 0.25;
     }
     velocity = vec3(position - start) / dt;
 }

@@ -18,6 +18,7 @@ struct Varyings {
 // Salida del vertex shader de terreno y mallas
 struct SurfaceVSOut {
     float4 position : SV_Position;
+    float clip : SV_ClipDistance0;  // reflectClip (common.slang)
     Varyings v;
 };
 

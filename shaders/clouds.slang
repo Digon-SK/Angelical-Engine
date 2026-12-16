@@ -57,8 +57,7 @@ CloudVSOut vertexMain(uint vertexId : SV_VulkanVertexID, uint instance : SV_Vulk
     return o;
 }
 
-[shader("fragment")]
-float4 fragmentMain(CloudVaryings i) : SV_Target0 {
+float4 fragmentScene(CloudVaryings i) {
     float4 t = skyClouds.Sample(i.uv);
     float3 dir = normalize(i.rel);
     float a = saturate(t.r * 1.35) * frame.skyBand.w * i.fade * smoothstep(0.0, 0.06, dir.y);
@@ -69,4 +68,11 @@ float4 fragmentMain(CloudVaryings i) : SV_Target0 {
     // perspectiva aerea: las lejanas, pegadas al horizonte, toman el tono del cielo de detras
     col = lerp(col, skyGradient(dir.y), smoothstep(0.22, 0.0, dir.y) * 0.55);
     return float4(displayToScene(col), a);
+}
+
+// Sin HDR (como en PS2): la escena se guarda en 8 bits y se recorta en blanco al escribir, asi que
+// la exposicion de la hora se aplica aqui y no en el post (common.slang: toSceneTarget)
+[shader("fragment")]
+float4 fragmentMain(CloudVaryings i) : SV_Target0 {
+    return toSceneTarget(fragmentScene(i));
 }

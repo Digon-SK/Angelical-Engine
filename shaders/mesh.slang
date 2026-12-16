@@ -210,6 +210,7 @@ SurfaceVSOut vertexMain(MeshVertex i, uint instance : SV_VulkanInstanceID) {
         o.v.vDiffuse = float3(l.diffuse.x, l.specular.x, 0.0);
     }
     o.position = psxSnap(mul(rel, frame.viewProj));
+    o.clip = reflectClip(rel.xyz);
     return o;
 }
 
@@ -376,6 +377,7 @@ float4 fragmentMain(SurfaceFragIn fin) : SV_Target0 {
 #ifdef FOLIAGE_EDGE
     if (cover >= 0.995) discard;  // tarjeta sin textura: ya esta entera en la pasada opaca
 #endif
-    return float4(shadeSurface(albedo, vin.material.a, emissive), cover);
+    // sin HDR: exposicion al escribir en la escena de 8 bits (common.slang: toSceneTarget)
+    return toSceneTarget(float4(shadeSurface(albedo, vin.material.a, emissive), cover));
 }
 #endif

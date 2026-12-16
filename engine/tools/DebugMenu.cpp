@@ -80,16 +80,37 @@ bool DebugMenu::saveEffects(Engine& e) {
         {"post.vc_tint_r", iniFloat(p.vcTint[0])},
         {"post.vc_tint_g", iniFloat(p.vcTint[1])},
         {"post.vc_tint_b", iniFloat(p.vcTint[2])},
+        {"post.ico_diffusion", iniFloat(p.icoDiffusion)},
+        {"post.ico_tint_r", iniFloat(p.icoTint[0])},
+        {"post.ico_tint_g", iniFloat(p.icoTint[1])},
+        {"post.ico_tint_b", iniFloat(p.icoTint[2])},
+        {"post.ico_gain_r", iniFloat(p.icoGain[0])},
+        {"post.ico_gain_g", iniFloat(p.icoGain[1])},
+        {"post.ico_gain_b", iniFloat(p.icoGain[2])},
         {"post.vc_offset", iniFloat(p.vcOffset)},
         {"post.trails", b(p.trails)},
         {"post.trail_persistence", iniFloat(p.trailPersistence)},
         {"post.trails_reproject", iniFloat(p.trailsReproject)},
         {"post.trail_tint_r", iniFloat(p.trailTint[0])},
         {"render.vol_clouds", b(s.volClouds.enabled)},
+        {"render.vol_cloud_base", iniFloat(s.volClouds.base)},
+        {"render.vol_cloud_top", iniFloat(s.volClouds.top)},
+        {"render.vol_cloud_scale", iniFloat(s.volClouds.scale)},
+        {"render.vol_cloud_threshold", iniFloat(s.volClouds.threshold)},
         {"render.vol_cloud_density", iniFloat(s.volClouds.density)},
+        {"render.vol_cloud_height_factor", iniFloat(s.volClouds.heightFactor)},
+        {"render.vol_cloud_detail_scale", iniFloat(s.volClouds.detailScale)},
+        {"render.vol_cloud_absorb_cloud", iniFloat(s.volClouds.absorbCloud)},
+        {"render.vol_cloud_absorb_sun", iniFloat(s.volClouds.absorbSun)},
+        {"render.vol_cloud_steps", iniFloat(s.volClouds.steps)},
+        {"render.vol_cloud_light_steps", iniFloat(s.volClouds.lightSteps)},
+        {"render.vol_cloud_ambient", iniFloat(s.volClouds.ambient)},
+        {"render.vol_cloud_brightness", iniFloat(s.volClouds.brightness)},
+        {"render.vol_cloud_vertex_light", b(s.volClouds.vertexLight)},
+        {"render.vol_cloud_light_grid", iniFloat(s.volClouds.lightGrid)},
         {"render.vol_cloud_distance", iniFloat(s.volClouds.maxDistance)},
-        {"render.vol_cloud_altitude", iniFloat(s.volClouds.minAltitude)},
         {"render.vol_cloud_wind", iniFloat(s.volClouds.wind)},
+        {"render.vol_cloud_half_res", b(s.volClouds.halfResolution)},
         {"post.trail_tint_g", iniFloat(p.trailTint[1])},
         {"post.trail_tint_b", iniFloat(p.trailTint[2])},
         {"post.bloom_intensity", iniFloat(p.bloomIntensity)},
@@ -291,6 +312,9 @@ void DebugMenu::buildEffects(Engine& e, std::vector<Item>& items) {
     flt("Filtro PS2: cantidad", &p.vcGlow, 0.0f, 1.0f, 0.01f);
     color("Filtro PS2: tinte", p.vcTint, 2.0f);
     flt("Filtro PS2: desplazamiento", &p.vcOffset, 0.0f, 8.0f, 0.25f);
+    flt("ICO: difusion", &p.icoDiffusion, 0.0f, 1.0f, 1.0f / 128.0f);
+    color("ICO: tinte de la difusion", p.icoTint, 2.0f);
+    color("ICO: ganancia (HighLight)", p.icoGain, 2.0f);
     flt("Moderno: intensidad", &p.bloomIntensity, 0.0f, 1.0f, 0.005f);
     flt("Clásico: umbral", &p.bloomThreshold, 0.0f, 4.0f, 0.05f);
     flt("Clásico: intensidad", &p.bloomLegacyIntensity, 0.0f, 3.0f, 0.05f);
@@ -299,14 +323,28 @@ void DebugMenu::buildEffects(Engine& e, std::vector<Item>& items) {
     flt("Persistencia", &p.trailPersistence, 0.0f, 0.95f, 0.01f);
     flt("Seguir a la cámara", &p.trailsReproject, 0.0f, 1.0f, 0.05f);
     color("Tinte de la estela", p.trailTint, 1.5f);
-    header("NUBES VOLUMÉTRICAS (AL VOLAR)");
+    header("NUBES VOLUMÉTRICAS");
     {
         VolumetricCloudSettings& v = e.settings.volClouds;
         boolean("Activadas", &v.enabled);
-        flt("Densidad (x 180 nubes)", &v.density, 0.0f, 4.0f, 0.05f);
-        flt("Distancia máxima (m)", &v.maxDistance, 150.0f, 3000.0f, 25.0f);
-        flt("Altura mínima (m)", &v.minAltitude, -100.0f, 2000.0f, 10.0f);
+        flt("Panza (m)", &v.base, -100.0f, 3000.0f, 10.0f);
+        flt("Techo (m)", &v.top, 0.0f, 4000.0f, 10.0f);
+        flt("Escala de la forma", &v.scale, 0.05f, 10.0f, 0.05f);
+        flt("Umbral", &v.threshold, 0.0f, 2.0f, 0.01f);
+        flt("Densidad", &v.density, 0.0f, 400.0f, 1.0f);
+        flt("Gradiente de altura", &v.heightFactor, 0.05f, 10.0f, 0.05f);
+        flt("Escala del detalle", &v.detailScale, 0.05f, 10.0f, 0.05f);
+        flt("Absorción en la nube", &v.absorbCloud, 0.0f, 10.0f, 0.05f);
+        flt("Absorción hacia el sol", &v.absorbSun, 0.0f, 10.0f, 0.05f);
+        flt("Pasos", &v.steps, 4.0f, 256.0f, 1.0f);
+        flt("Pasos hacia la luz", &v.lightSteps, 1.0f, 64.0f, 1.0f);
+        boolean("Luz por vértices", &v.vertexLight);
+        flt("Red de luz (m)", &v.lightGrid, 20.0f, 1000.0f, 10.0f);
+        flt("Brillo", &v.brightness, 0.0f, 2.0f, 0.01f);
+        flt("Ambiente", &v.ambient, 0.0f, 4.0f, 0.05f);
+        flt("Distancia máxima (m)", &v.maxDistance, 500.0f, 40000.0f, 250.0f);
         flt("Viento (m/s)", &v.wind, 0.0f, 40.0f, 0.5f);
+        boolean("Media resolución", &v.halfResolution);
     }
     header("IMAGEN");
     flt("Exposición (EV)", &p.exposureBias, -4.0f, 4.0f, 0.05f);
@@ -460,6 +498,19 @@ void DebugMenu::buildTimeCycle(Engine& e, std::vector<Item>& items) {
     color("Banda del horizonte", &k.sky.band, 1.0f, 0.01f);
     color("Nube con luz", &k.sky.cloudLit, 1.0f, 0.01f);
     color("Nube en sombra", &k.sky.cloudShade, 1.0f, 0.01f);
+    header("AGUA");
+    color("Color del agua (honda)", &k.water.deep, 1.0f, 0.01f);
+    color("Tinte de lo sumergido x", &k.water.tint, 2.0f, 0.01f);
+    color("Tinte del reflejo x", &k.water.reflection, 2.0f, 0.01f);
+    action("Copiar esta agua a todas las franjas", [this, &tc] {
+        const WaterColors w = tc.keys[size_t(m_key)].water;
+        for (TimeCycleKey& o : tc.keys) o.water = w;
+        status("Agua copiada a las " + std::to_string(tc.keys.size()) + " franjas");
+    });
+    action("Agua de fábrica (la de ICO) en esta franja", [this, &k] {
+        k.water = WaterColors{};
+        status("Agua de fábrica en las " + hourText(k.hour));
+    });
     header("POST-PROCESADO DE LA HORA");
     color("Filtro PS2: tinte x", &k.filterTint, 2.0f, 0.01f);
     flt("Filtro PS2: cantidad x", &k.filterAmount, 0.0f, 4.0f, 0.05f);

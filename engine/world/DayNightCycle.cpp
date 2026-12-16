@@ -94,6 +94,7 @@ void DayNightCycle::recompute() {
     s.painted = paintedSkyForElevation(s.sunElevation);
     s.filterTint = vec3(1.0f);
     s.filterAmount = s.trailsAmount = s.fogDensity = 1.0f;
+    s.water = WaterColors{};
     if (timeCycle && timeCycle->enabled && !timeCycle->keys.empty()) {
         const TimeCycleKey k = timeCycle->sample(timeOfDay);
         s.lightColor = k.sun;
@@ -106,6 +107,7 @@ void DayNightCycle::recompute() {
         s.filterTint = k.filterTint;
         s.filterAmount = k.filterAmount;
         s.trailsAmount = k.trails;
+        s.water = k.water;
     }
 }
 

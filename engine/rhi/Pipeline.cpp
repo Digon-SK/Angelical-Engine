@@ -157,6 +157,14 @@ VkPipeline createGraphicsPipeline(Device& device, const GraphicsPipelineDesc& d,
         att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
         att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         att.alphaBlendOp = VK_BLEND_OP_ADD;
+    } else if (d.blend == BlendMode::Premultiplied) {
+        att.blendEnable = VK_TRUE;
+        att.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        att.colorBlendOp = VK_BLEND_OP_ADD;
+        att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        att.alphaBlendOp = VK_BLEND_OP_ADD;
     } else if (d.blend == BlendMode::Additive) {
         att.blendEnable = VK_TRUE;
         att.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
@@ -240,8 +248,8 @@ void DescriptorPool::init(Device& device, u32 maxSets) {
     VkDescriptorPoolSize sizes[] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, maxSets * 2},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, maxSets},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, maxSets * 2},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, maxSets * 4},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, maxSets * 4},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, maxSets * 16},  // el conjunto de la escena lleva 13
     };
     VkDescriptorPoolCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     ci.maxSets = maxSets;

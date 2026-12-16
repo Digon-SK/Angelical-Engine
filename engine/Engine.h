@@ -5,6 +5,7 @@
 #include "core/JobSystem.h"
 #include "physics/ActiveRagdoll.h"
 #include "physics/PhysicsWorld.h"
+#include "physics/WaterSim.h"
 #include "platform/Input.h"
 #include "platform/Window.h"
 #include "render/Renderer.h"
@@ -41,10 +42,12 @@ public:
     Input input;
     Renderer renderer;
     PhysicsWorld physics;
+    WaterSim water;                   // oleaje: columnas de agua de Box3D alrededor de waterFocus
+    dvec3 waterFocus{0.0};            // la rejilla de agua sigue a este punto (el jugador)
     DayNightCycle dayNight;
-    TimeCycle timeCycle;              // franjas horarias editables (assets/timecyc.dat)
+    TimeCycle timeCycle;              // franjas horarias editables (assets/timecyc.json)
     std::string iniPath = "engine.ini";
-    std::string timeCyclePath = "assets/timecyc.dat";
+    std::string timeCyclePath = "assets/timecyc.json";
     bool timeCycleMirror = true;      // al guardar, copia tambien al arbol de fuentes
     DebugMenu debugMenu;              // Ctrl+M
     FoliageSystem foliage;   // vegetacion/props procedurales (el juego define las capas)
@@ -71,6 +74,8 @@ public:
     const float* profile() const { return m_profileMs; }
 
 private:
+    void loadTimeCycle();
+
     float m_time = 0.0f;
     float m_fps = 0.0f;
     float m_frameMs = 0.0f;

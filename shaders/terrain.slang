@@ -74,6 +74,7 @@ SurfaceVSOut vertexMain(TerrainVertex i, uint instance : SV_VulkanInstanceID) {
         o.v.vDiffuse = float3(l.diffuse.x, l.specular.x, 0.0);
     }
     o.position = psxSnap(mul(float4(rel, 1.0), frame.viewProj));
+    o.clip = reflectClip(rel);
     return o;
 }
 #endif
@@ -368,5 +369,6 @@ float4 fragmentMain(SurfaceFragIn fin) : SV_Target0 {
     albedo *= lerp(1.0, 0.55, wet);
     roughness = lerp(roughness, 0.3, wet);
 
-    return float4(shadeSurface(albedo, roughness, float3(0.0)), 1.0);
+    // sin HDR: exposicion al escribir en la escena de 8 bits (common.slang: toSceneTarget)
+    return toSceneTarget(float4(shadeSurface(albedo, roughness, float3(0.0)), 1.0));
 }

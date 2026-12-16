@@ -16,8 +16,7 @@ enum class LightingMode : i32 {
 };
 
 // ColourFilter: filtro de color de la era PS2 (resplandor sin umbral, tintado, desplazado y saturado)
-enum class BloomMode : i32 { Off = 0, Legacy = 1, Modern = 2, ColourFilter = 3, Count };
-enum class Tonemapper : i32 { None = 0, Reinhard = 1, ACES = 2, Uncharted2 = 3, AgX = 4, Count };
+enum class BloomMode : i32 { Off = 0, Legacy = 1, Modern = 2, ColourFilter = 3, Ico = 4, Count };
 enum class YCbCrMatrix : i32 { BT601 = 0, BT709 = 1, BT2020 = 2 };
 enum class QualityPreset : i32 { Potato = 0, Low = 1, Medium = 2, High = 3, Ultra = 4 };
 // Estilo visual global (combinacion de tecnicas): independiente del preset de calidad
@@ -45,7 +44,6 @@ struct PostSettings {
     float dofRange = 120.0f;
     bool kawaseBlur = false;           // Kawase (rapido) en vez de gaussiano separable
 
-    Tonemapper tonemapper = Tonemapper::ACES;
     float exposureBias = 0.0f;         // EV
     float gamma = 2.2f;
     float contrast = 1.0f;
@@ -76,6 +74,17 @@ struct PostSettings {
     float vcGlow = 0.12f;               // cuanto se suma (0..1)
     float vcTint[3] = {0.52f, 0.57f, 0.66f};  // color del filtro (frio)
     float vcOffset = 2.0f;             // desplazamiento en pixeles de una imagen de 448 lineas
+    // Imagen de ICO (BloomMode::Ico), sacada de su ejecutable de PS2 y de los ajustes por fase
+    // (object/stagesetting/*.ssb): sin tonemapper ni curva de gamma propia; todo ocurre en color de
+    // pantalla de 8 bits. "Post Effect 1": la imagen se funde con una copia desenfocada de si misma
+    // tintada (139,136,132)/128 con alfa 40/128 (difusion blanda, no bloom con umbral). "HighLight
+    // Color": al final la imagen se redibuja sobre si misma con MODULATE (R,G,B)/128 y la GS recorta
+    // en 255, asi que es una ganancia por canal que quema las luces (128 = neutra; exteriores de
+    // ICO entre 1,10 y 1,30). El "Feedback Effect" (fotograma anterior a baja resolucion) son los
+    // trails, con el peso de su "Motion Blur" (32/128).
+    float icoDiffusion = 40.0f / 128.0f;
+    float icoTint[3] = {139.0f / 128.0f, 136.0f / 128.0f, 132.0f / 128.0f};
+    float icoGain[3] = {149.0f / 128.0f, 149.0f / 128.0f, 140.0f / 128.0f};  // la cascada (taki.ssb)
     // Trails: la imagen anterior se arrastra sobre la nueva (realimentacion), estelas en las luces
     // y en el movimiento de camara
     bool trails = false;
@@ -165,6 +174,10 @@ struct RenderSettings {
     float fogDensity = 0.00012f;
     float fogHeightFalloff = 0.0035f;
     bool water = true;
+    // Reflejo plano del agua (como los modelos *_ref de ICO): la escena se dibuja reflejada en el plano del
+    // agua mas cercana a esta fraccion de la resolucion interna
+    bool waterReflections = true;
+    float waterReflectionScale = 0.5f;
 
     PostSettings post;
 
@@ -176,7 +189,6 @@ struct RenderSettings {
 
 const char* toString(LightingMode m);
 const char* toString(BloomMode m);
-const char* toString(Tonemapper m);
 const char* toString(QualityPreset p);
 const char* toString(VisualStyle s);
 } // namespace hz

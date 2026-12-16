@@ -36,6 +36,31 @@ static void preciseWaitUntil(std::chrono::steady_clock::time_point target) {
     }
 }
 
+// Carga el timecyc (JSON). Un timecyc.dat del formato anterior se migra una sola vez: si su
+// .json hermano no existe, se lee el .dat y se escribe el .json, que pasa a ser el que se usa y
+// se guarda. Un .json que existe nunca se sobrescribe al arrancar (aunque tenga un error).
+void Engine::loadTimeCycle() {
+    namespace fs = std::filesystem;
+    const fs::path configured(timeCyclePath);
+    const bool isJson = configured.extension() == ".json";
+    fs::path json = configured;
+    if (!isJson) json.replace_extension(".json");
+    timeCyclePath = json.string();
+    std::error_code ec;
+    if (fs::exists(json, ec)) {
+        if (!timeCycle.load(timeCyclePath)) DebugMenu::generateTimeCycle(*this);
+        return;
+    }
+    fs::path legacy = configured;
+    if (isJson) legacy.replace_extension(".dat");
+    if (timeCycle.load(legacy.string())) {
+        const bool ok = timeCycle.save(timeCyclePath);
+        HZ_INFO("Timecyc: %s migrado a %s (%s)", legacy.string().c_str(), timeCyclePath.c_str(), ok ? "ok" : "ERROR al escribir");
+        return;
+    }
+    DebugMenu::generateTimeCycle(*this);
+}
+
 int Engine::run(Application& app, int argc, char** argv) {
     std::filesystem::current_path(executableDir(argv));  // shaders/ y engine.ini junto al ejecutable
 #if defined(_WIN32)
@@ -101,6 +126,7 @@ int Engine::run(Application& app, int argc, char** argv) {
                     "(Vulkan 1.2 y las caracteristicas obligatorias). El registro indica que falta.");
     }
     physics.init(terrain);
+    water.init(terrain);
     foliage.init(terrain, tp.seed);
     foliageFar.init(terrain, tp.seed ^ 0x5bd1e995u, 512.0f);
     // arboles, rocas y gigantes hacen sombra en el prelight horneado
@@ -112,14 +138,14 @@ int Engine::run(Application& app, int argc, char** argv) {
     if (const char* hr = std::getenv("HZ_HOUR")) dayNight.timeOfDay = float(std::atof(hr));  // pruebas: hora de inicio
     dayNight.timeScale = config.getFloat("world.time_scale", 60.0f);
     dayNight.latitudeDeg = config.getFloat("world.latitude", 35.0f);
-    // Ciclo de tiempo: assets/timecyc.dat (o world.timecyc / HZ_TIMECYC); sin archivo, una franja por
+    // Ciclo de tiempo: assets/timecyc.json (o world.timecyc / HZ_TIMECYC); sin archivo, una franja por
     // hora con los valores del cielo fisico (se guarda desde el menu Ctrl+M)
     timeCyclePath = config.getString("world.timecyc", timeCyclePath);
     if (const char* tc = std::getenv("HZ_TIMECYC"); tc && *tc) {
         timeCyclePath = tc;
         timeCycleMirror = false;
     }
-    if (!timeCycle.load(timeCyclePath)) DebugMenu::generateTimeCycle(*this);
+    loadTimeCycle();
     dayNight.timeCycle = &timeCycle;
     HZ_INFO("Timecyc: %zu franjas (%s)%s", timeCycle.keys.size(), timeCyclePath.c_str(), timeCycle.enabled ? "" : " desactivado");
     camera.fovY = glm::radians(settings.fovDegrees);
@@ -161,7 +187,21 @@ int Engine::run(Application& app, int argc, char** argv) {
         m_prof[1] += lap();
         physics.updateTerrainColliders(physicsFocus);
         m_prof[2] += lap();
-        physics.update(dt, [&](float h) { app.onFixedUpdate(*this, h); });
+        physics.update(dt, [&](float h) {
+            app.onFixedUpdate(*this, h);
+            if (settings.water) water.step(h, waterFocus);
+        });
+        water.frame(physics.paused ? 0.0f : dt, physics.alpha());
+        renderer.setWaterData(water.gpuData());
+        if (static const bool prof = std::getenv("HZ_GPU_PROF") != nullptr; prof && settings.water) {
+            static double acc = 0.0, peak = 0.0, since = 0.0;
+            static int n = 0;
+            acc += water.stats().stepMs, peak = std::max(peak, double(water.stats().stepMs)), since += dt, ++n;
+            if (since > 2.0) {
+                HZ_INFO("CPU agua (Box3D): %.3f ms por paso, maximo %.3f, %u columnas", acc / n, peak, water.stats().columns);
+                acc = peak = since = 0.0, n = 0;
+            }
+        }
         m_prof[3] += lap();
         app.onRender(*this);
         debugMenu.draw(*this);
@@ -212,6 +252,7 @@ int Engine::run(Application& app, int argc, char** argv) {
     app.onShutdown(*this);
     foliage.shutdown(&physics);
     foliageFar.shutdown(&physics);
+    water.shutdown();
     physics.shutdown();
     renderer.shutdown();
     window.destroy();

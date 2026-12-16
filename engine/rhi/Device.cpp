@@ -135,6 +135,7 @@ constexpr FeatureReq kRequiredFeatures[] = {
     {"fillModeNonSolid", &VkPhysicalDeviceFeatures::fillModeNonSolid},            // wireframe de depuracion
     {"textureCompressionBC", &VkPhysicalDeviceFeatures::textureCompressionBC},    // texturas BC
     {"depthClamp", &VkPhysicalDeviceFeatures::depthClamp},                        // "pancaking" en sombras
+    {"shaderClipDistance", &VkPhysicalDeviceFeatures::shaderClipDistance},        // reflejo plano del agua
 };
 constexpr const char* kRequiredExtensions[] = {
     VK_KHR_SWAPCHAIN_EXTENSION_NAME,

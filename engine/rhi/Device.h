@@ -19,7 +19,9 @@ struct DeviceCaps {
     bool shaderInfoAMD = false;          // VK_AMD_shader_info (HZ_SHADER_STATS=1): registros y memoria por shader
     float maxAnisotropy = 1.0f;
     VkFormat depthFormat = VK_FORMAT_D32_SFLOAT;
-    VkFormat hdrFormat = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+    // imagen de la escena: 8 bits por canal (sin HDR, como el framebuffer de PS2). sRGB para que los
+    // 8 bits se repartan como en pantalla (sin bandas en las sombras) y la mezcla siga siendo lineal
+    VkFormat hdrFormat = VK_FORMAT_R8G8B8A8_SRGB;
     u64 deviceLocalBytes = 0;
 };
 
