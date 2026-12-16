@@ -1441,6 +1441,14 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
     si.pSignalSemaphores = &signal;
     VK_CHECK(vkQueueSubmit(m_device.graphicsQueue(), 1, &si, f.fence));
     m_cpuAccum[6] += cpuLap();
+    {
+        static const char* shotPath = std::getenv("HZ_SCREENSHOT");
+        static const u64 shotFrame = std::getenv("HZ_SCREENSHOT_FRAME") ? u64(std::atoll(std::getenv("HZ_SCREENSHOT_FRAME"))) : 300;
+        if (shotPath && *shotPath && !m_screenshotDone && m_frameNumber >= shotFrame) {
+            VK_CHECK(vkWaitForFences(m_device.handle(), 1, &f.fence, VK_TRUE, UINT64_MAX));
+            captureSwapchain(imageIndex, shotPath);
+        }
+    }
     if (!m_swapchain.present(signal, imageIndex)) m_swapchainDirty = true;
     m_cpuAccum[7] += cpuLap();
 
@@ -1509,5 +1517,48 @@ void Renderer::shutdown() {
     m_passes.destroy();
     m_swapchain.destroy();
     m_device.shutdown();
+}
+} // namespace hz
+
+namespace hz {
+// Captura de la imagen de la swapchain (ya terminada, en PRESENT_SRC) a un PPM binario (P6)
+void Renderer::captureSwapchain(u32 imageIndex, const char* path) {
+    const VkExtent2D ext = m_swapchain.extent();
+    const VkDeviceSize bytes = VkDeviceSize(ext.width) * ext.height * 4;
+    Buffer rb = createBuffer(m_device, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryUsage::GpuToCpu, "Screenshot");
+    const VkImage img = m_swapchain.image(imageIndex);
+    m_device.immediateSubmit([&](VkCommandBuffer c) {
+        imageBarrier(c, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0,
+                     VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkBufferImageCopy r{};
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.imageExtent = {ext.width, ext.height, 1};
+        vkCmdCopyImageToBuffer(c, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, 1, &r);
+        imageBarrier(c, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                     VK_ACCESS_TRANSFER_READ_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    });
+    vmaInvalidateAllocation(m_device.allocator(), rb.allocation, 0, VK_WHOLE_SIZE);
+    const u8* px = static_cast<const u8*>(rb.mapped);
+    const VkFormat fmt = m_swapchain.format();
+    const bool bgra = fmt == VK_FORMAT_B8G8R8A8_SRGB || fmt == VK_FORMAT_B8G8R8A8_UNORM;
+    if (FILE* out = std::fopen(path, "wb")) {
+        std::fprintf(out, "P6\n%u %u\n255\n", ext.width, ext.height);
+        std::vector<u8> row(size_t(ext.width) * 3);
+        for (u32 y = 0; y < ext.height; ++y) {
+            for (u32 x = 0; x < ext.width; ++x) {
+                const u8* p = px + (size_t(y) * ext.width + x) * 4;
+                row[x * 3 + 0] = bgra ? p[2] : p[0];
+                row[x * 3 + 1] = p[1];
+                row[x * 3 + 2] = bgra ? p[0] : p[2];
+            }
+            std::fwrite(row.data(), 1, row.size(), out);
+        }
+        std::fclose(out);
+        HZ_INFO("Captura: %s (%ux%u, frame %llu)", path, ext.width, ext.height, (unsigned long long)m_frameNumber);
+    } else {
+        HZ_ERROR("No se pudo escribir la captura %s", path);
+    }
+    destroyBuffer(m_device, rb);
+    m_screenshotDone = true;
 }
 } // namespace hz

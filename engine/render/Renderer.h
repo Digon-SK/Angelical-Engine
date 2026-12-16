@@ -148,6 +148,8 @@ public:
     Device& device() { return m_device; }
     TerrainSystem& terrain() { return m_terrain; }
     const RenderStats& stats() const { return m_stats; }
+    // HZ_SCREENSHOT=<ruta.ppm> (+ HZ_SCREENSHOT_FRAME, por defecto 300): captura ese frame y lo indica
+    bool screenshotDone() const { return m_screenshotDone; }
     const DeviceCaps& caps() const { return m_device.caps(); }
     VkExtent2D outputExtent() const { return m_swapchain.extent(); }
 
@@ -165,6 +167,8 @@ private:
     // Perfil de GPU: marcas de tiempo por pasada, medias al log cada 2 s
     static constexpr u32 kGpuMarks = 10;
     bool m_gpuProf = false;
+    bool m_screenshotDone = false;
+    void captureSwapchain(u32 imageIndex, const char* path);
     float m_timestampPeriod = 1.0f;
     double m_gpuAccum[kGpuMarks] = {};
     double m_cpuAccum[8] = {};

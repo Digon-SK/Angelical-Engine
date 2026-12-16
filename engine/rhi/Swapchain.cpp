@@ -61,7 +61,7 @@ bool Swapchain::create(Device& device, u32 width, u32 height, PresentMode mode) 
     ci.imageColorSpace = chosen.colorSpace;
     ci.imageExtent = m_extent;
     ci.imageArrayLayers = 1;
-    ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;  // + capturas (HZ_SCREENSHOT)
     u32 families[2] = {device.graphicsFamily(), device.presentFamily()};
     if (families[0] != families[1]) {
         ci.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
