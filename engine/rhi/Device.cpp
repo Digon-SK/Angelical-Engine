@@ -4,8 +4,12 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
+#include <string>
 
 namespace hz {
+
+static constexpr u32 kMinApiVersion = VK_API_VERSION_1_2;
 
 static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
                                                     VkDebugUtilsMessageTypeFlagsEXT,
@@ -22,8 +26,9 @@ bool Device::init(Window& window, bool validation) {
     }
     u32 loaderVersion = VK_API_VERSION_1_0;
     if (vkEnumerateInstanceVersion) vkEnumerateInstanceVersion(&loaderVersion);
-    if (loaderVersion < VK_API_VERSION_1_1) {
-        HZ_ERROR("Se requiere Vulkan 1.1 como minimo");
+    if (loaderVersion < kMinApiVersion) {
+        HZ_ERROR("Se requiere Vulkan 1.2 como minimo (loader %u.%u). Actualiza los drivers de la GPU.",
+                 VK_API_VERSION_MAJOR(loaderVersion), VK_API_VERSION_MINOR(loaderVersion));
         return false;
     }
 
@@ -57,15 +62,18 @@ bool Device::init(Window& window, bool validation) {
         bool found = false;
         for (auto& l : props)
             if (std::strcmp(l.layerName, "VK_LAYER_KHRONOS_validation") == 0) found = true;
-        if (found) layers.push_back("VK_LAYER_KHRONOS_validation");
-        else HZ_WARN("Capa de validacion no disponible (instala el Vulkan SDK para usarla)");
+        if (!found) {
+            HZ_ERROR("Se pidio validacion pero VK_LAYER_KHRONOS_validation no esta instalada (Vulkan SDK)");
+            return false;
+        }
+        layers.push_back("VK_LAYER_KHRONOS_validation");
     }
 
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "Angelical";
     app.pEngineName = "Angelical Engine";
     app.engineVersion = VK_MAKE_VERSION(0, 1, 0);
-    app.apiVersion = loaderVersion >= VK_API_VERSION_1_2 ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1;
+    app.apiVersion = kMinApiVersion;
 
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
@@ -112,6 +120,71 @@ bool Device::init(Window& window, bool validation) {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+//  Requisitos obligatorios de la GPU. No hay caminos alternativos: si falta algo, la GPU se descarta.
+// ---------------------------------------------------------------------------
+namespace {
+struct FeatureReq {
+    const char* name;
+    VkBool32 VkPhysicalDeviceFeatures::*field;
+};
+constexpr FeatureReq kRequiredFeatures[] = {
+    {"multiDrawIndirect", &VkPhysicalDeviceFeatures::multiDrawIndirect},          // un draw call para todo el terreno
+    {"drawIndirectFirstInstance", &VkPhysicalDeviceFeatures::drawIndirectFirstInstance},
+    {"samplerAnisotropy", &VkPhysicalDeviceFeatures::samplerAnisotropy},
+    {"fillModeNonSolid", &VkPhysicalDeviceFeatures::fillModeNonSolid},            // wireframe de depuracion
+    {"textureCompressionBC", &VkPhysicalDeviceFeatures::textureCompressionBC},    // texturas BC
+    {"depthClamp", &VkPhysicalDeviceFeatures::depthClamp},                        // "pancaking" en sombras
+};
+constexpr const char* kRequiredExtensions[] = {
+    VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+    // per-vertex emulado: el fragment shader lee los 3 vertices de su triangulo
+    VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME,
+};
+constexpr VkFormatFeatureFlags kDepthFeatures = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+constexpr VkFormatFeatureFlags kHdrFeatures = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                              VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                                              VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+
+bool formatHas(VkPhysicalDevice pd, VkFormat format, VkFormatFeatureFlags features) {
+    VkFormatProperties p;
+    vkGetPhysicalDeviceFormatProperties(pd, format, &p);
+    return (p.optimalTilingFeatures & features) == features;
+}
+
+// Lista (separada por comas) de lo que le falta a la GPU; vacia si cumple todo
+std::string missingRequirements(VkPhysicalDevice pd, const VkPhysicalDeviceProperties& props) {
+    std::string missing;
+    auto add = [&](const std::string& what) { missing += (missing.empty() ? "" : ", ") + what; };
+    if (props.apiVersion < kMinApiVersion) add("Vulkan 1.2");
+
+    u32 extCount = 0;
+    vkEnumerateDeviceExtensionProperties(pd, nullptr, &extCount, nullptr);
+    std::vector<VkExtensionProperties> exts(extCount);
+    vkEnumerateDeviceExtensionProperties(pd, nullptr, &extCount, exts.data());
+    for (const char* req : kRequiredExtensions) {
+        bool found = false;
+        for (auto& e : exts)
+            if (std::strcmp(e.extensionName, req) == 0) found = true;
+        if (!found) add(req);
+    }
+
+    VkPhysicalDeviceFeatures features;
+    vkGetPhysicalDeviceFeatures(pd, &features);
+    for (const FeatureReq& f : kRequiredFeatures)
+        if (!(features.*f.field)) add(f.name);
+    VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR bary{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};
+    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    f2.pNext = &bary;
+    vkGetPhysicalDeviceFeatures2(pd, &f2);
+    if (!bary.fragmentShaderBarycentric) add("fragmentShaderBarycentric");
+
+    if (!formatHas(pd, VK_FORMAT_D32_SFLOAT, kDepthFeatures)) add("D32_SFLOAT");
+    if (!formatHas(pd, VK_FORMAT_B10G11R11_UFLOAT_PACK32, kHdrFeatures)) add("B10G11R11_UFLOAT");
+    return missing;
+}
+} // namespace
+
 bool Device::pickPhysicalDevice() {
     u32 count = 0;
     vkEnumeratePhysicalDevices(m_instance, &count, nullptr);
@@ -126,16 +199,11 @@ bool Device::pickPhysicalDevice() {
     for (VkPhysicalDevice pd : devices) {
         VkPhysicalDeviceProperties props;
         vkGetPhysicalDeviceProperties(pd, &props);
-        if (props.apiVersion < VK_API_VERSION_1_1) continue;
-
-        u32 extCount = 0;
-        vkEnumerateDeviceExtensionProperties(pd, nullptr, &extCount, nullptr);
-        std::vector<VkExtensionProperties> exts(extCount);
-        vkEnumerateDeviceExtensionProperties(pd, nullptr, &extCount, exts.data());
-        bool swapchain = false;
-        for (auto& e : exts)
-            if (std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) swapchain = true;
-        if (!swapchain) continue;
+        const std::string missing = missingRequirements(pd, props);
+        if (!missing.empty()) {
+            HZ_WARN("GPU descartada: %s (falta: %s)", props.deviceName, missing.c_str());
+            continue;
+        }
 
         u32 qCount = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(pd, &qCount, nullptr);
@@ -153,7 +221,10 @@ bool Device::pickPhysicalDevice() {
             if (isGfx && gfx == ~0u) gfx = i;
             if (canPresent && present == ~0u) present = i;
         }
-        if (gfx == ~0u || present == ~0u) continue;
+        if (gfx == ~0u || present == ~0u) {
+            HZ_WARN("GPU descartada: %s (falta: cola grafica con presentacion)", props.deviceName);
+            continue;
+        }
 
         VkPhysicalDeviceMemoryProperties mem;
         vkGetPhysicalDeviceMemoryProperties(pd, &mem);
@@ -178,7 +249,7 @@ bool Device::pickPhysicalDevice() {
         }
     }
     if (!m_physical) {
-        HZ_ERROR("Ninguna GPU cumple los requisitos (Vulkan 1.1 + swapchain)");
+        HZ_ERROR("Ninguna GPU cumple los requisitos del motor (mira las GPUs descartadas arriba)");
         return false;
     }
     HZ_INFO("GPU: %s (Vulkan %u.%u, %llu MB VRAM)", m_caps.name.c_str(), VK_API_VERSION_MAJOR(m_caps.apiVersion),
@@ -187,30 +258,15 @@ bool Device::pickPhysicalDevice() {
 }
 
 bool Device::formatSupports(VkFormat format, VkFormatFeatureFlags features) const {
-    VkFormatProperties p;
-    vkGetPhysicalDeviceFormatProperties(m_physical, format, &p);
-    return (p.optimalTilingFeatures & features) == features;
+    return formatHas(m_physical, format, features);
 }
 
 bool Device::createDevice() {
-    VkPhysicalDeviceFeatures supported;
-    vkGetPhysicalDeviceFeatures(m_physical, &supported);
-    VkPhysicalDeviceFeatures enabled{};
-    // Solo se activan caracteristicas opcionales: el motor tiene alternativas para todas.
-    enabled.multiDrawIndirect = supported.multiDrawIndirect;
-    enabled.drawIndirectFirstInstance = supported.drawIndirectFirstInstance;
-    enabled.geometryShader = supported.geometryShader;
-    enabled.samplerAnisotropy = supported.samplerAnisotropy;
-    enabled.fillModeNonSolid = supported.fillModeNonSolid;
-    enabled.textureCompressionBC = supported.textureCompressionBC;  // texturas BC3 (DXT5)
-    enabled.depthClamp = supported.depthClamp;
-    m_caps.multiDrawIndirect = supported.multiDrawIndirect;
-    m_caps.drawIndirectFirstInstance = supported.drawIndirectFirstInstance;
-    m_caps.geometryShader = supported.geometryShader;
-    m_caps.samplerAnisotropy = supported.samplerAnisotropy;
-    m_caps.fillModeNonSolid = supported.fillModeNonSolid;
-    m_caps.textureCompressionBC = supported.textureCompressionBC;
-    m_caps.depthClamp = supported.depthClamp;
+    VkPhysicalDeviceFeatures2 features2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    for (const FeatureReq& f : kRequiredFeatures) features2.features.*f.field = VK_TRUE;
+    VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR bary{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};
+    bary.fragmentShaderBarycentric = VK_TRUE;
+    features2.pNext = &bary;
 
     float priority = 1.0f;
     VkDeviceQueueCreateInfo queues[2]{};
@@ -225,67 +281,29 @@ bool Device::createDevice() {
         queueCount = 2;
     }
 
-    // Baricentricas en el fragment shader: el fragmento lee los 3 vertices de su triangulo sin
-    // geometry shader (la emulacion per-vertex cuesta casi lo mismo que el per-pixel normal)
-    std::vector<const char*> exts = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
-    VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR bary{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};
-    {
+    std::vector<const char*> exts(std::begin(kRequiredExtensions), std::end(kRequiredExtensions));
+    if (std::getenv("HZ_SHADER_STATS")) {  // estadisticas de los shaders compilados (solo para medir)
         u32 extCount = 0;
         vkEnumerateDeviceExtensionProperties(m_physical, nullptr, &extCount, nullptr);
         std::vector<VkExtensionProperties> available(extCount);
         vkEnumerateDeviceExtensionProperties(m_physical, nullptr, &extCount, available.data());
-        bool hasExt = false;
-        for (auto& e : available) {
-            if (std::strcmp(e.extensionName, VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME) == 0) hasExt = true;
-            // estadisticas de los shaders compilados (solo para medir: HZ_SHADER_STATS=1)
-            if (std::strcmp(e.extensionName, VK_AMD_SHADER_INFO_EXTENSION_NAME) == 0 && std::getenv("HZ_SHADER_STATS")) {
+        for (auto& e : available)
+            if (std::strcmp(e.extensionName, VK_AMD_SHADER_INFO_EXTENSION_NAME) == 0) {
                 exts.push_back(VK_AMD_SHADER_INFO_EXTENSION_NAME);
                 m_caps.shaderInfoAMD = true;
             }
-        }
-        if (hasExt && vkGetPhysicalDeviceFeatures2) {
-            VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-            f2.pNext = &bary;
-            vkGetPhysicalDeviceFeatures2(m_physical, &f2);
-            if (bary.fragmentShaderBarycentric) {
-                exts.push_back(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
-                m_caps.fragmentBarycentric = true;
-            }
-        }
     }
-    VkPhysicalDeviceFeatures2 features2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-    features2.features = enabled;
-    if (m_caps.fragmentBarycentric) {
-        bary.pNext = features2.pNext;
-        bary.fragmentShaderBarycentric = VK_TRUE;
-        features2.pNext = &bary;
-    }
+
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    dci.pNext = &features2;
     dci.queueCreateInfoCount = queueCount;
     dci.pQueueCreateInfos = queues;
     dci.enabledExtensionCount = u32(exts.size());
     dci.ppEnabledExtensionNames = exts.data();
-    if (features2.pNext) dci.pNext = &features2;  // las caracteristicas van en la cadena pNext
-    else dci.pEnabledFeatures = &enabled;
     VK_CHECK(vkCreateDevice(m_physical, &dci, nullptr, &m_device));
     volkLoadDevice(m_device);
     vkGetDeviceQueue(m_device, m_graphicsFamily, 0, &m_graphicsQueue);
     vkGetDeviceQueue(m_device, m_presentFamily, 0, &m_presentQueue);
-
-    // Formato de profundidad: D32 float (ideal para Z invertida), con alternativa D24
-    const VkFormatFeatureFlags depthFeat = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
-    if (formatSupports(VK_FORMAT_D32_SFLOAT, depthFeat)) m_caps.depthFormat = VK_FORMAT_D32_SFLOAT;
-    else if (formatSupports(VK_FORMAT_X8_D24_UNORM_PACK32, depthFeat)) m_caps.depthFormat = VK_FORMAT_X8_D24_UNORM_PACK32;
-    else m_caps.depthFormat = VK_FORMAT_D16_UNORM;
-
-    // HDR: B10G11R11 usa la mitad de ancho de banda que RGBA16F (clave en GPUs antiguas)
-    const VkFormatFeatureFlags colorFeat = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-                                           VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
-    if (formatSupports(VK_FORMAT_B10G11R11_UFLOAT_PACK32, colorFeat)) m_caps.hdrFormat = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
-    else m_caps.hdrFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
-
-    HZ_INFO("Caracteristicas: multiDrawIndirect=%d geometryShader=%d baricentricas=%d anisotropia=%d depthClamp=%d",
-            m_caps.multiDrawIndirect, m_caps.geometryShader, m_caps.fragmentBarycentric, m_caps.samplerAnisotropy, m_caps.depthClamp);
     return true;
 }
 

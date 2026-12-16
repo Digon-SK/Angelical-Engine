@@ -2,16 +2,16 @@
 
 Motor de mundo abierto 3D escrito desde cero en C++20 sobre Vulkan, con terreno procedimental,
 física Box3D, active ragdolls, ciclo día/noche y una cadena de post-procesado completa.
-Pensado para escalar desde GPUs antiguas (Vulkan 1.1, sin features modernas obligatorias) hasta
-hardware actual a cientos de FPS. Repositorio privado; lo usa el juego **Kiri** como submódulo
+Exige Vulkan 1.2 y un conjunto fijo de características (ver [Requisitos de GPU](#requisitos-de-gpu)),
+sin caminos alternativos, y escala hasta hardware actual a cientos de FPS. Repositorio privado; lo usa el juego **Kiri** como submódulo
 (`angelical/`).
 
 ## Contenido
 - `engine/`: la biblioteca `hz_engine` (núcleo, plataforma, RHI de Vulkan, render, mundo, animación,
   física y menú de depuración).
 - `shaders/`: GLSL que se compila a SPIR-V en cada build (`bin/shaders/*.spv`).
-- `CMakeLists.txt`: descarga las dependencias (Vulkan-Headers, volk, VMA, SDL3, glm, Box3D y, si no hay
-  Vulkan SDK, glslang) y crea `hz_engine` y `hz_shaders`.
+- `CMakeLists.txt`: descarga las dependencias (Vulkan-Headers, volk, VMA, SDL3, glm y Box3D), usa el
+  compilador de shaders del Vulkan SDK y crea `hz_engine` y `hz_shaders`.
 
 ## Compilar
 Lo normal es compilarlo dentro del juego (`add_subdirectory(angelical)`). Solo, para comprobar que la
@@ -23,7 +23,18 @@ cmake --build build
 ```
 
 Requisitos: Windows, Visual Studio 2022 (o Build Tools) con "Desktop development with C++" (incluye
-CMake y Ninja). No hace falta el Vulkan SDK.
+CMake y Ninja) y el **Vulkan SDK** (https://vulkan.lunarg.com/sdk/home) con la variable de entorno
+`VULKAN_SDK` definida (el instalador la define). Sin el SDK, CMake se detiene: no hay alternativa.
+
+## Requisitos de GPU
+Obligatorios, sin caminos alternativos. Al arrancar, cada GPU que no los cumple se descarta con un aviso
+que dice qué le falta; si no queda ninguna, el motor no arranca.
+- Vulkan 1.2 (loader y driver).
+- Extensiones: `VK_KHR_swapchain` y `VK_KHR_fragment_shader_barycentric` (con `fragmentShaderBarycentric`).
+- Características: `multiDrawIndirect`, `drawIndirectFirstInstance`, `samplerAnisotropy`,
+  `fillModeNonSolid`, `textureCompressionBC` y `depthClamp`.
+- Formatos: `D32_SFLOAT` (profundidad muestreable) y `B10G11R11_UFLOAT` (color HDR con mezcla).
+- La capa de validación (`--validation`) exige tenerla instalada (Vulkan SDK); si falta, el motor no arranca.
 
 ## Arquitectura
 
@@ -179,12 +190,12 @@ La resolución interna por defecto es el 100 % de la ventana (`render_scale`). L
     que se ve. `fieldHeight` queda para generar los vértices.
 - Mallas instanciadas (cubos, esferas, cápsulas) en un buffer de instancias.
 - Pipeline cache en disco, frames en vuelo configurables, Mailbox sin vsync.
-- Fallbacks automáticos si faltan multiDrawIndirect, geometry shader, anisotropía, etc.
+- Sin fallbacks: las características de la GPU que usa el motor son obligatorias.
 
 ### Máquinas antiguas
 Preset `Potato`: render al 60 %, sin sombras ni nubes, bloom clásico a ¼ de resolución, menos
 distancia de terreno y menos nodos. Para ganar aún más, se combina con `lighting = 1` (per-vertex).
-Sólo se exige Vulkan 1.1 con render passes clásicos.
+Los requisitos de GPU no cambian: el preset solo baja la calidad.
 
 ## Dirección de arte: "Sexta generación" texturizada (por defecto)
 Estilo de los juegos de PS2 y principios de PS3 que sirven de referencia (ICO, Shadow of the
@@ -196,7 +207,7 @@ Colossus, GTA San Andreas, Red Dead Redemption). Se toman solo principios técni
   - El compresor está en `tools/bcn.py` (numpy): eje principal y mínimos cuadrados
     para el color, 8 niveles para el alfa (altura o recorte).
   - `python tools/bake_textures.py --size 128` hornea la versión grande.
-  - El formato es `HZTEX002`. Si la GPU no admite BC, el motor las descomprime a RGBA8 al cargar.
+  - El formato es `HZTEX002`. BC es obligatorio en la GPU: se suben comprimidas tal cual.
   - Cada textura conserva su paleta indexada de 256 colores (CLUT, como en la consola) antes de
     comprimirse, y tiene mipmaps:
   - suelos: hierba, hierba seca, tierra, arena, arena coralina, barro, musgo, hojarasca, flores,
@@ -354,10 +365,7 @@ principios de estilo, ningún personaje ni diseño concreto.
     aspecto de prelight), las texturas y la niebla; más adelante, luces locales o lo que haga falta.
   - Cuesta casi lo mismo que el per-pixel normal: unos 370 FPS frente a 380 con 40.000 instancias en
     una RX 6600.
-  - Alternativas:
-    - GPU sin esa extensión: geometry shader que entrega el triángulo (unas 4,5 veces más lento con
-      mucha vegetación).
-    - Sin geometry shader: per-vertex real.
+  - La extensión es obligatoria: no hay variante con geometry shader ni caída a per-vertex real.
 - Opcional: *snap* de vértices estilo PSX.
 - **Sombras prelight según la hora** (por defecto, `engine/render/PrelightShadows`). No hay sombras
   dinámicas ni se dibuja la escena desde el sol. En su lugar, una textura imita la luz horneada de

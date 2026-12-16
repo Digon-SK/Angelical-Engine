@@ -184,40 +184,6 @@ void Renderer::createWorldMapTextures(const WorldMap* map) {
 // (3 = BC3/DXT5, bloques de 4x4 en 16 bytes). Despues, por cada mip, los datos de todas las capas.
 namespace {
 size_t bc3MipBytes(u32 s) { const size_t b = std::max(1u, (s + 3) / 4); return b * b * 16; }
-// Sin soporte de BC en la GPU: se descomprime aqui (BC3 -> RGBA8)
-void decodeBc3(const u8* src, u32 s, u8* dst) {
-    const u32 nb = std::max(1u, (s + 3) / 4);
-    for (u32 by = 0; by < nb; ++by)
-        for (u32 bx = 0; bx < nb; ++bx, src += 16) {
-            u8 a[8] = {src[0], src[1]};
-            if (a[0] > a[1]) for (int k = 1; k < 7; ++k) a[k + 1] = u8(((7 - k) * a[0] + k * a[1]) / 7);
-            else {
-                for (int k = 1; k < 5; ++k) a[k + 1] = u8(((5 - k) * a[0] + k * a[1]) / 5);
-                a[6] = 0, a[7] = 255;
-            }
-            u64 abits = 0;
-            for (int j = 0; j < 6; ++j) abits |= u64(src[2 + j]) << (8 * j);
-            const u32 c0 = src[8] | (src[9] << 8), c1 = src[10] | (src[11] << 8);
-            auto exp = [](u32 c, int k) {
-                const u32 r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
-                const u32 v[3] = {(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)};
-                return v[k];
-            };
-            u8 pal[4][3];
-            for (int k = 0; k < 3; ++k) {
-                const u32 e0 = exp(c0, k), e1 = exp(c1, k);
-                pal[0][k] = u8(e0), pal[1][k] = u8(e1), pal[2][k] = u8((2 * e0 + e1) / 3), pal[3][k] = u8((e0 + 2 * e1) / 3);
-            }
-            const u32 cbits = src[12] | (src[13] << 8) | (src[14] << 16) | (u32(src[15]) << 24);
-            for (u32 i = 0; i < 16; ++i) {
-                const u32 x = bx * 4 + (i & 3), y = by * 4 + (i >> 2);
-                if (x >= s || y >= s) continue;
-                u8* d = dst + (size_t(y) * s + x) * 4;
-                const u32 ci = (cbits >> (2 * i)) & 3;
-                d[0] = pal[ci][0], d[1] = pal[ci][1], d[2] = pal[ci][2], d[3] = a[(abits >> (3 * i)) & 7];
-            }
-        }
-}
 }  // namespace
 
 // Lee un archivo HZTEX001/002 entero (datos de todos los mips). false si no existe o no es valido.
@@ -284,21 +250,6 @@ static Image loadTextureArray(Device& device, const std::string& path, const cha
                 HZ_WARN("%s: %s no coincide en tamano/mips/formato; se ignora", debugName, extraPath.c_str());
             }
         }
-    }
-    if (bc3 && !device.caps().textureCompressionBC) {  // GPU sin BC: se descomprime a RGBA8
-        std::vector<u8> rgba;
-        size_t src = 0;
-        for (u32 m = 0; m < mips; ++m) {
-            const u32 s = std::max(1u, size >> m);
-            for (u32 l = 0; l < layers; ++l, src += bc3MipBytes(s)) {
-                const size_t at = rgba.size();
-                rgba.resize(at + size_t(s) * s * 4);
-                decodeBc3(blob.data() + src, s, rgba.data() + at);
-            }
-        }
-        blob.swap(rgba);
-        bc3 = false;
-        HZ_WARN("La GPU no admite texturas BC: %s se descomprime a RGBA8", path.c_str());
     }
     if (blob.empty()) {
         if (warnMissing) HZ_WARN("Sin texturas (%s)", path.c_str());
@@ -589,7 +540,6 @@ void Renderer::applySettings() {
 
 // ---------------------------------------------------------------------------
 void Renderer::createPipelines() {
-    const DeviceCaps& caps = m_device.caps();
     auto sh = [&](const char* name) { return loadShaderModule(m_device, std::string("shaders/") + name); };
     VkShaderModule terrainVs = sh("terrain.vert.spv"), terrainFs = sh("terrain.frag.spv");
     VkShaderModule terrainShadowVs = sh("terrain_shadow.vert.spv");
@@ -611,7 +561,7 @@ void Renderer::createPipelines() {
     t.vertex = terrainVs;
     t.fragment = terrainFs;
     m_terrainPipe = createGraphicsPipeline(m_device, t, m_pipelineCache);
-    if (caps.fillModeNonSolid) {
+    {
         GraphicsPipelineDesc w = t;
         w.polygon = VK_POLYGON_MODE_LINE;
         w.cull = VK_CULL_MODE_NONE;
@@ -625,7 +575,7 @@ void Renderer::createPipelines() {
     shadow.hasColor = false;
     shadow.cull = VK_CULL_MODE_NONE;
     shadow.depthCompare = VK_COMPARE_OP_LESS_OR_EQUAL;
-    shadow.depthClamp = caps.depthClamp;  // "pancaking": casters fuera del rango no se recortan
+    shadow.depthClamp = true;  // "pancaking": casters fuera del rango no se recortan
     shadow.depthBias = true;
     m_terrainShadow = createGraphicsPipeline(m_device, shadow, m_pipelineCache);
 
@@ -668,36 +618,14 @@ void Renderer::createPipelines() {
     ms.fragment = meshShadowFs;
     m_meshShadow = createGraphicsPipeline(m_device, ms, m_pipelineCache);
 
-    // Variante "per-vertex emulado" (per-pixel que reproduce Gouraud). Preferida: baricentricas en
-    // el fragment shader (lee los 3 vertices directamente). Alternativa: geometry shader que
-    // entrega el triangulo completo (mucho mas lento en GPUs modernas con muchos triangulos).
-    if (caps.fragmentBarycentric) {
-        VkShaderModule terrainEmulFs = sh("terrain_bary.frag.spv"), meshEmulFs = sh("mesh_bary.frag.spv");
-        GraphicsPipelineDesc te = t;
-        te.fragment = terrainEmulFs;
-        m_terrainEmulPipe = createGraphicsPipeline(m_device, te, m_pipelineCache);
-        GraphicsPipelineDesc me = m;
-        me.fragment = meshEmulFs;
-        m_meshEmulPipe = createGraphicsPipeline(m_device, me, m_pipelineCache);
-        VkShaderModule edgeFs = sh("mesh_bary_edge.frag.spv");
-        m_meshEmulEdgePipe = createGraphicsPipeline(m_device, edgeDesc(me, edgeFs), m_pipelineCache);
-        VkShaderModule tsFs = sh("terrain_bary_solid.frag.spv"), msFs = sh("mesh_bary_solid.frag.spv"), tfFs = sh("terrain_bary_far.frag.spv");
-        te.fragment = tsFs;
-        m_terrainEmulSolidPipe = createGraphicsPipeline(m_device, te, m_pipelineCache);
-        te.fragment = tfFs;
-        m_terrainEmulFarPipe = createGraphicsPipeline(m_device, te, m_pipelineCache);
-        me.fragment = msFs;
-        m_meshEmulSolidPipe = createGraphicsPipeline(m_device, me, m_pipelineCache);
-        for (auto s : {terrainEmulFs, meshEmulFs, edgeFs, tsFs, msFs, tfFs}) vkDestroyShaderModule(m_device.handle(), s, nullptr);
-    } else if (caps.geometryShader) {
-        VkShaderModule gs = sh("vertex_emul.geom.spv");
+    // Variante "per-vertex emulado" (per-pixel que reproduce Gouraud): baricentricas en el fragment
+    // shader (VK_KHR_fragment_shader_barycentric, obligatoria), que lee los 3 vertices del triangulo.
+    {
         VkShaderModule terrainEmulFs = sh("terrain_emul.frag.spv"), meshEmulFs = sh("mesh_emul.frag.spv");
         GraphicsPipelineDesc te = t;
-        te.geometry = gs;
         te.fragment = terrainEmulFs;
         m_terrainEmulPipe = createGraphicsPipeline(m_device, te, m_pipelineCache);
         GraphicsPipelineDesc me = m;
-        me.geometry = gs;
         me.fragment = meshEmulFs;
         m_meshEmulPipe = createGraphicsPipeline(m_device, me, m_pipelineCache);
         VkShaderModule edgeFs = sh("mesh_emul_edge.frag.spv");
@@ -709,7 +637,7 @@ void Renderer::createPipelines() {
         m_terrainEmulFarPipe = createGraphicsPipeline(m_device, te, m_pipelineCache);
         me.fragment = msFs;
         m_meshEmulSolidPipe = createGraphicsPipeline(m_device, me, m_pipelineCache);
-        for (auto s : {gs, terrainEmulFs, meshEmulFs, edgeFs, tsFs, msFs, tfFs}) vkDestroyShaderModule(m_device.handle(), s, nullptr);
+        for (auto x : {terrainEmulFs, meshEmulFs, edgeFs, tsFs, msFs, tfFs}) vkDestroyShaderModule(m_device.handle(), x, nullptr);
     }
 
     GraphicsPipelineDesc sky;
@@ -926,9 +854,7 @@ void Renderer::updateFrameData(FrameData& f, const Camera& camIn, const SkyState
     u.fogColor = vec4(sky.fogColor, s.fogDensity * sky.fogDensity);
     u.fogParams = vec4(s.fogHeightFalloff, s.viewDistance, s.clouds ? 1.0f : 0.0f, 0.48f);
     u.screen = vec4(float(m_internalW), float(m_internalH), 1.0f / float(m_internalW), 1.0f / float(m_internalH));
-    LightingMode mode = s.lighting;
-    if (mode == LightingMode::VertexEmulated && !m_terrainEmulPipe) mode = LightingMode::PerVertex;  // sin geometry shaders
-    u.lighting = glm::ivec4(int(mode), s.celBands, s.pcfQuality, s.psxVertexSnap ? 1 : 0);
+    u.lighting = glm::ivec4(int(s.lighting), s.celBands, s.pcfQuality, s.psxVertexSnap ? 1 : 0);
     u.lightingParams = vec4(s.rimStrength, s.specularStrength, s.psxSnapResolution, 1.0f / float(m_shadowRes));
     {
         // Paleta del estilo grafico segun la elevacion del sol (colores de display -> lineal)
@@ -948,7 +874,7 @@ void Renderer::updateFrameData(FrameData& f, const Camera& camIn, const SkyState
         float t = glm::clamp((e - a.e) / (b.e - a.e), 0.0f, 1.0f);
         t = t * t * (3.0f - 2.0f * t);
         auto lin = [&](const vec3& x, const vec3& y) { return glm::pow(glm::mix(x, y, t), vec3(2.2f)); };
-        const bool graphic = mode == LightingMode::Graphic;
+        const bool graphic = s.lighting == LightingMode::Graphic;
         u.gSkyTop = vec4(lin(a.top, b.top), graphic ? 1.0f : 0.0f);
         u.gHorizon = vec4(lin(a.hor, b.hor), 6.0f);
         u.gLight = vec4(lin(a.light, b.light), 1.0f);
@@ -1277,23 +1203,14 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
     m_terrain.recordUploads(cmd, m_frameIndex);
     m_prelight.recordUploads(cmd, m_frameNumber, u32(m_frames.size()));
 
-    const DeviceCaps& caps = m_device.caps();
     const u32 maxNodes = u32(f.nodes.size / (sizeof(vec4) * 2));
-    const bool multiDraw = caps.multiDrawIndirect && caps.drawIndirectFirstInstance;
     u32 drawCalls = 0;
-    // nodos [first, first + count) de la lista de la vista v
+    // nodos [first, first + count) de la lista de la vista v: todo el rango en UN draw call (multiDrawIndirect)
     auto drawTerrainRange = [&](u32 v, u32 first, u32 count) {
         if (count == 0) return;
         VkDeviceSize offset = (VkDeviceSize(v) * maxNodes + first) * sizeof(VkDrawIndexedIndirectCommand);
-        if (multiDraw) {  // todo el rango en UN draw call
-            vkCmdDrawIndexedIndirect(cmd, f.indirect.buffer, offset, count, sizeof(VkDrawIndexedIndirectCommand));
-            drawCalls++;
-        } else {  // GPUs antiguas: un draw por nodo desde la lista ya filtrada
-            auto* c = reinterpret_cast<VkDrawIndexedIndirectCommand*>(static_cast<u8*>(f.indirect.mapped) + offset);
-            for (u32 i = 0; i < count; ++i)
-                vkCmdDrawIndexed(cmd, c[i].indexCount, 1, c[i].firstIndex, c[i].vertexOffset, c[i].firstInstance);
-            drawCalls += count;
-        }
+        vkCmdDrawIndexedIndirect(cmd, f.indirect.buffer, offset, count, sizeof(VkDrawIndexedIndirectCommand));
+        drawCalls++;
     };
     auto drawTerrainView = [&](u32 v) { drawTerrainRange(v, 0, drawCounts[v]); };
     auto bindTerrain = [&](VkPipeline p) {
@@ -1369,8 +1286,8 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
         vkCmdSetViewport(cmd, 0, 1, &vp);
         vkCmdSetScissor(cmd, 0, 1, &sc);
 
-        const bool emul = m_settings->lighting == LightingMode::VertexEmulated && m_terrainEmulPipe;
-        VkPipeline tp = (m_settings->wireframe && m_terrainWire) ? m_terrainWire : (emul ? m_terrainEmulPipe : m_terrainPipe);
+        const bool emul = m_settings->lighting == LightingMode::VertexEmulated;
+        VkPipeline tp = m_settings->wireframe ? m_terrainWire : (emul ? m_terrainEmulPipe : m_terrainPipe);
         // Orden por oclusion: 1) mallas solidas (edificios, muros, rocas): tapan mucho suelo y no
         // descartan pixeles, asi que escriben profundidad con la prueba temprana; 2) terreno, el
         // sombreado mas caro por pixel: la prueba temprana descarta el suelo bajo los edificios;

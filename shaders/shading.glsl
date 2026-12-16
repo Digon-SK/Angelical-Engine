@@ -2,13 +2,13 @@
 #ifndef HZ_SHADING_GLSL
 #define HZ_SHADING_GLSL
 #define USE_SHADOWS 1
-#ifdef BARY_EMULATION
+#ifdef VERTEX_EMULATION
 #extension GL_EXT_fragment_shader_barycentric : require
 #endif
 #include "common.glsl"
 #include "vertex_io.glsl"
 
-#ifdef BARY_EMULATION
+#ifdef VERTEX_EMULATION
 // Emulacion por baricentricas: cada salida del vertex shader llega SIN interpolar, como los 3
 // valores de los vertices del triangulo; el fragment interpola lo que necesita con
 // gl_BaryCoordEXT (perspectiva-correcta, igual que la interpolacion fija) y ademas evalua la
@@ -40,18 +40,9 @@ void loadVaryings() {
     vin.prelit = BARY_LERP(pvPrelit);
     vin.fx = vec4(pvFx[0].x, BARY_LERP(pvFx).yzw);  // el id no se interpola
 }
-#define triPos pvRelPos
-#define triNormal pvNormal
-#define bary gl_BaryCoordEXT
 #else
 layout(location = 0) in Vin { VARYINGS } vin;
 void loadVaryings() {}
-#ifdef VERTEX_EMULATION
-// Datos del triangulo completo entregados por el geometry shader
-layout(location = 11) flat in vec3 triPos[3];
-layout(location = 14) flat in vec3 triNormal[3];
-layout(location = 17) in vec3 bary;
-#endif
 #endif
 
 layout(location = 0) out vec4 outColor;
@@ -199,8 +190,8 @@ vec3 shadeSurface(vec3 albedo, float roughness, vec3 emissive) {
 
 #ifdef VERTEX_EMULATION
     // "Per-vertex emulado": cada fragmento evalua el MISMO modelo de luz que el vertex shader
-    // Gouraud, pero en los 3 vertices de su triangulo (posicion y normal entregadas por el
-    // geometry shader), y lo interpola con las baricentricas perspectiva-correctas: el resultado
+    // Gouraud, pero en los 3 vertices de su triangulo (leidos con baricentricas en el
+    // fragment shader), y lo interpola con las baricentricas perspectiva-correctas: el resultado
     // es identico al per-vertex (brillos lavados, facetas, luz que "salta" entre vertices),
     // incluido el ambiente hemisferico. Como el calculo ocurre en el fragmento, se le pueden
     // sumar tecnicas por pixel: sombras, texturas, niebla, luces locales, etc.

@@ -45,7 +45,6 @@ enum class BlendMode { None, Alpha, Additive };
 
 struct GraphicsPipelineDesc {
     VkShaderModule vertex = VK_NULL_HANDLE;
-    VkShaderModule geometry = VK_NULL_HANDLE;
     VkShaderModule fragment = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkRenderPass renderPass = VK_NULL_HANDLE;

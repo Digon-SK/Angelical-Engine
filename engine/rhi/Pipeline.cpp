@@ -116,7 +116,6 @@ VkPipeline createGraphicsPipeline(Device& device, const GraphicsPipelineDesc& d,
         stages.push_back(s);
     };
     addStage(VK_SHADER_STAGE_VERTEX_BIT, d.vertex);
-    addStage(VK_SHADER_STAGE_GEOMETRY_BIT, d.geometry);
     addStage(VK_SHADER_STAGE_FRAGMENT_BIT, d.fragment);
 
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
@@ -216,7 +215,7 @@ VkSampler createSampler(Device& device, VkFilter filter, VkSamplerAddressMode ad
     ci.addressModeU = ci.addressModeV = ci.addressModeW = address;
     ci.maxLod = VK_LOD_CLAMP_NONE;
     ci.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
-    if (anisotropy > 1.0f && device.caps().samplerAnisotropy) {
+    if (anisotropy > 1.0f) {  // samplerAnisotropy es obligatoria
         ci.anisotropyEnable = VK_TRUE;
         ci.maxAnisotropy = std::min(anisotropy, device.caps().maxAnisotropy);
     }

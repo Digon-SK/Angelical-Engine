@@ -8,22 +8,18 @@
 namespace hz {
 class Window;
 
+// Requisitos obligatorios (sin alternativas): Vulkan 1.2, VK_KHR_swapchain,
+// VK_KHR_fragment_shader_barycentric, multiDrawIndirect + drawIndirectFirstInstance,
+// samplerAnisotropy, fillModeNonSolid, textureCompressionBC, depthClamp, profundidad D32_SFLOAT y
+// color HDR B10G11R11. Una GPU que no los cumple se descarta al arrancar.
 struct DeviceCaps {
     std::string name;
     u32 apiVersion = 0;
     bool discrete = false;
-    bool multiDrawIndirect = false;      // un solo draw call para todo el terreno
-    bool drawIndirectFirstInstance = false;
-    bool geometryShader = false;         // emulacion per-vertex en per-pixel (via alternativa)
-    bool fragmentBarycentric = false;    // VK_KHR_fragment_shader_barycentric: emulacion per-vertex sin geometry shader
     bool shaderInfoAMD = false;          // VK_AMD_shader_info (HZ_SHADER_STATS=1): registros y memoria por shader
-    bool samplerAnisotropy = false;
-    bool fillModeNonSolid = false;       // wireframe de depuracion
-    bool textureCompressionBC = false;   // BC1-BC7 (texturas de superficie comprimidas)
-    bool depthClamp = false;             // "pancaking" en sombras
     float maxAnisotropy = 1.0f;
     VkFormat depthFormat = VK_FORMAT_D32_SFLOAT;
-    VkFormat hdrFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+    VkFormat hdrFormat = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
     u64 deviceLocalBytes = 0;
 };
 
