@@ -36,6 +36,31 @@ static void preciseWaitUntil(std::chrono::steady_clock::time_point target) {
     }
 }
 
+// Carga el timecyc (JSON). Un timecyc.dat del formato anterior se migra una sola vez: si su
+// .json hermano no existe, se lee el .dat y se escribe el .json, que pasa a ser el que se usa y
+// se guarda. Un .json que existe nunca se sobrescribe al arrancar (aunque tenga un error).
+void Engine::loadTimeCycle() {
+    namespace fs = std::filesystem;
+    const fs::path configured(timeCyclePath);
+    const bool isJson = configured.extension() == ".json";
+    fs::path json = configured;
+    if (!isJson) json.replace_extension(".json");
+    timeCyclePath = json.string();
+    std::error_code ec;
+    if (fs::exists(json, ec)) {
+        if (!timeCycle.load(timeCyclePath)) DebugMenu::generateTimeCycle(*this);
+        return;
+    }
+    fs::path legacy = configured;
+    if (isJson) legacy.replace_extension(".dat");
+    if (timeCycle.load(legacy.string())) {
+        const bool ok = timeCycle.save(timeCyclePath);
+        HZ_INFO("Timecyc: %s migrado a %s (%s)", legacy.string().c_str(), timeCyclePath.c_str(), ok ? "ok" : "ERROR al escribir");
+        return;
+    }
+    DebugMenu::generateTimeCycle(*this);
+}
+
 int Engine::run(Application& app, int argc, char** argv) {
     std::filesystem::current_path(executableDir(argv));  // shaders/ y engine.ini junto al ejecutable
 #if defined(_WIN32)
@@ -113,14 +138,14 @@ int Engine::run(Application& app, int argc, char** argv) {
     if (const char* hr = std::getenv("HZ_HOUR")) dayNight.timeOfDay = float(std::atof(hr));  // pruebas: hora de inicio
     dayNight.timeScale = config.getFloat("world.time_scale", 60.0f);
     dayNight.latitudeDeg = config.getFloat("world.latitude", 35.0f);
-    // Ciclo de tiempo: assets/timecyc.dat (o world.timecyc / HZ_TIMECYC); sin archivo, una franja por
+    // Ciclo de tiempo: assets/timecyc.json (o world.timecyc / HZ_TIMECYC); sin archivo, una franja por
     // hora con los valores del cielo fisico (se guarda desde el menu Ctrl+M)
     timeCyclePath = config.getString("world.timecyc", timeCyclePath);
     if (const char* tc = std::getenv("HZ_TIMECYC"); tc && *tc) {
         timeCyclePath = tc;
         timeCycleMirror = false;
     }
-    if (!timeCycle.load(timeCyclePath)) DebugMenu::generateTimeCycle(*this);
+    loadTimeCycle();
     dayNight.timeCycle = &timeCycle;
     HZ_INFO("Timecyc: %zu franjas (%s)%s", timeCycle.keys.size(), timeCyclePath.c_str(), timeCycle.enabled ? "" : " desactivado");
     camera.fovY = glm::radians(settings.fovDegrees);

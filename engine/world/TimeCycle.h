@@ -36,8 +36,9 @@ struct TimeCycleKey {
 };
 
 // Ciclo de tiempo editable: N franjas horarias con todos los colores de la escena; entre franjas
-// se interpola linealmente (con vuelta de 24 h). Se guarda en un archivo de texto con una linea
-// por franja. Si no existe se genera muestreando el cielo fisico (DayNightCycle).
+// se interpola linealmente (con vuelta de 24 h). Se guarda en JSON (glaze, campos con nombre:
+// {"enabled": true, "keys": [{"hour": 6, "sun": [r, g, b], ...}]}). Si no existe se genera
+// muestreando el cielo fisico (DayNightCycle).
 class TimeCycle {
 public:
     static constexpr int kFloatsPerKey = 47;
@@ -46,9 +47,14 @@ public:
     bool enabled = true;
     std::vector<TimeCycleKey> keys;  // ordenadas por hora
 
+    // .json con glaze; cualquier otra extension se lee con el formato anterior (timecyc.dat, una
+    // linea de kFloatsPerKey numeros por franja) para poder migrarlo
     bool load(const std::string& path);
-    bool save(const std::string& path) const;
+    bool save(const std::string& path) const;  // siempre JSON
     TimeCycleKey sample(float hour) const;
     void sort();
+
+private:
+    bool loadLegacyDat(const std::string& path);
 };
 } // namespace hz
