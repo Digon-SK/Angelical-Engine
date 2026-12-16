@@ -4,12 +4,12 @@ set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "$<$<CONFIG:Debug,RelWithDebInfo>:Embedd
 project(AngelicalEngine VERSION 0.1.0 LANGUAGES C CXX)
 
 # ---------------------------------------------------------------------------
-#  Angelical Engine - motor de mundo abierto en C++20 + Vulkan
+#  Angelical Engine - motor de mundo abierto en C++23 + Vulkan
 #  Se usa como subdirectorio del juego (add_subdirectory(angelical)) o solo, para compilar la
 #  biblioteca hz_engine y los shaders.
 # ---------------------------------------------------------------------------
 if(PROJECT_IS_TOP_LEVEL)
-    set(CMAKE_CXX_STANDARD 20)
+    set(CMAKE_CXX_STANDARD 23)
     set(CMAKE_CXX_STANDARD_REQUIRED ON)
     set(CMAKE_C_STANDARD 17)
     set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -102,7 +102,26 @@ FetchContent_Declare(ktx
     URL_HASH SHA256=9412cb45045a503005acd47d98f9e8b47154634a50b4df21e17a1dfa8971d323
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 
-FetchContent_MakeAvailable(vulkan_headers volk vma sdl3 glm box3d meshoptimizer ktx)
+# --- enkiTS: planificador de tareas (debajo de hz::JobSystem)
+set(ENKITS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(ENKITS_BUILD_C_INTERFACE OFF CACHE BOOL "" FORCE)
+set(ENKITS_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+set(ENKITS_INSTALL OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(enkits
+    URL      https://github.com/dougbinks/enkiTS/archive/refs/tags/v1.12.tar.gz
+    URL_HASH SHA256=8373b6199d56816bd3ba58432eae74e2ebd5afcfdffb723073cc34730b189fd5
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+
+# --- glaze: serializacion JSON por reflexion (solo cabeceras; pide C++23)
+set(glaze_DEVELOPER_MODE OFF CACHE BOOL "" FORCE)
+set(glaze_INSTALL OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(glaze
+    URL      https://github.com/stephenberry/glaze/archive/refs/tags/v9.1.0.tar.gz
+    URL_HASH SHA256=55f8a675397c505f9bee6c160e1c26b0085868f185d04d7a7727531fdbff4bd4
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    SYSTEM)  # sus cabeceras no pasan por el /W4 del motor
+
+FetchContent_MakeAvailable(vulkan_headers volk vma sdl3 glm box3d meshoptimizer ktx enkits glaze)
 # de KTX-Software solo se compila lo que enlaza el motor (ktx_read), no la biblioteca completa
 set_property(DIRECTORY ${ktx_SOURCE_DIR} PROPERTY EXCLUDE_FROM_ALL TRUE)
 

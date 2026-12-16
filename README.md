@@ -1,6 +1,6 @@
 # Angelical Engine
 
-Motor de mundo abierto 3D escrito desde cero en C++20 sobre Vulkan, con terreno procedimental,
+Motor de mundo abierto 3D escrito desde cero en C++23 sobre Vulkan, con terreno procedimental,
 física Box3D, active ragdolls, ciclo día/noche y una cadena de post-procesado completa.
 Exige Vulkan 1.2 y un conjunto fijo de características (ver [Requisitos de GPU](#requisitos-de-gpu)),
 sin caminos alternativos, y escala hasta hardware actual a cientos de FPS. Repositorio privado; lo usa el juego **Kiri** como submódulo
@@ -11,8 +11,8 @@ sin caminos alternativos, y escala hasta hardware actual a cientos de FPS. Repos
   física y menú de depuración).
 - `shaders/`: shaders en [Slang](https://shader-slang.org) que `slangc` compila a SPIR-V en cada build
   (`bin/shaders/*.spv`).
-- `CMakeLists.txt`: descarga las dependencias (Vulkan-Headers, volk, VMA, SDL3, glm y Box3D), usa el
-  compilador de shaders del Vulkan SDK y crea `hz_engine` y `hz_shaders`.
+- `CMakeLists.txt`: descarga las dependencias (Vulkan-Headers, volk, VMA, SDL3, glm, Box3D, meshoptimizer,
+  libktx, enkiTS y glaze), usa el compilador de shaders del Vulkan SDK y crea `hz_engine` y `hz_shaders`.
 
 ## Compilar
 Lo normal es compilarlo dentro del juego (`add_subdirectory(angelical)`). Solo, para comprobar que la
@@ -59,7 +59,8 @@ shaders/       Slang → SPIR-V (slangc del Vulkan SDK) en tiempo de compilació
 ```
 
 ### Multinúcleo
-- `JobSystem` propio con colas de prioridad alta/baja; `wait()` ayuda a ejecutar trabajo en vez de bloquear.
+- `JobSystem` sobre [enkiTS](https://github.com/dougbinks/enkiTS), con prioridad alta y baja; `wait()` ayuda a
+  ejecutar trabajo en vez de bloquear (el hilo principal solo toma trabajos de prioridad alta).
 - Box3D usa el mismo pool de hilos (callbacks `enqueueTask/finishTask`).
 - Generación de chunks de terreno y de colisionadores de altura en hilos de prioridad baja.
 - Culling por frustum en paralelo (`parallelFor`) por vista (cámara + cascadas de sombra).
@@ -532,11 +533,18 @@ CC0), la misma biblioteca que las texturas. De la foto solo se toma la forma de 
 Como el `timecyc` de los sandbox de la época: una tabla de franjas horarias con todos los colores de
 la escena; entre franjas se interpola linealmente (con vuelta de medianoche). La posición del sol y
 de la luna sigue siendo astronómica; el timecyc solo decide los colores (`engine/world/TimeCycle`).
-- Archivo: `assets/timecyc.dat` (otra ruta con `world.timecyc` en `engine.ini`). Una línea por
-  franja, 38 números: hora · sol/luna (luz directa, lineal HDR) · ambiente del cielo · ambiente del
-  suelo · niebla · exposición · densidad de niebla (×) · cielo pintado (arriba, medio, horizonte,
-  banda, nube con luz, nube en sombra; sRGB) · tinte del filtro PS2 (× `post.vc_tint`) · cantidad
-  del filtro (× `post.vc_glow`) · trails (× `post.trail_persistence`). `enabled = 0` lo desactiva.
+- Archivo: `assets/timecyc.json` (otra ruta con `world.timecyc` en `engine.ini`), leído y escrito
+  con [glaze](https://github.com/stephenberry/glaze) por reflexión del struct `TimeCycleKey`. Cada
+  franja de `keys` tiene: `hour` · `sun` (sol/luna, luz directa, lineal HDR) · `ambientSky` ·
+  `ambientGround` · `fog` · `exposure` · `fogDensity` (×) · `sky` (cielo pintado: `top`, `mid`,
+  `horizon`, `band`, `cloudLit`, `cloudShade`; sRGB) · `filterTint` (filtro PS2, × `post.vc_tint`)
+  · `filterAmount` (× `post.vc_glow`) · `trails` (× `post.trail_persistence`). Los colores son
+  `[r, g, b]`. `"enabled": false` lo desactiva. Se admiten comentarios `//` al leer (al guardar
+  desde el juego se pierden); una clave desconocida o un valor mal escrito se rechaza con la línea
+  y columna del error en la consola.
+- El formato anterior (`timecyc.dat`, una línea de 38 números por franja) se migra solo: si no hay
+  `.json`, se lee el `.dat` y se escribe el `.json` a su lado. Un `.json` que ya existe nunca se
+  sobrescribe al arrancar.
 - Si no existe, el juego genera 24 franjas (una por hora) con los valores del cielo físico, que se
   ven igual que antes. Se edita y se guarda en el juego con el menú de depuración.
 
@@ -556,8 +564,8 @@ de la luna sigue siendo astronómica; el timecyc solo decide los colores (`engin
   restaurarla desde el cielo físico, y editar todos sus colores. Cada color tiene una fila de
   intensidad (escala los tres canales) y una por canal. Al cerrar el menú el reloj vuelve a correr.
 - **Guardar**: los efectos se escriben en el `engine.ini` cargado cambiando solo esas claves (los
-  comentarios y el resto del archivo se respetan); el timecyc, en `assets/timecyc.dat`. Ambos se
-  copian también al árbol de fuentes (`engine.ini` y `assets/timecyc.dat` de la raíz), porque CMake
+  comentarios y el resto del archivo se respetan); el timecyc, en `assets/timecyc.json`. Ambos se
+  copian también al árbol de fuentes (`engine.ini` y `assets/timecyc.json` de la raíz), porque CMake
   vuelve a copiar esos archivos a `build/bin` al configurar y pisaría lo guardado.
   Ojo: las claves guardadas en `engine.ini` mandan sobre lo que fija el estilo (`render.style`).
 - "Descartar cambios" recarga el archivo correspondiente.
