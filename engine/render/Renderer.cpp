@@ -19,7 +19,10 @@ static constexpr const char* kPipelineCacheFile = "pipeline_cache.bin";
 bool Renderer::init(Window& window, RenderSettings& settings, std::shared_ptr<const TerrainGenerator> terrain, bool validation) {
     m_window = &window;
     m_settings = &settings;
-    if (!m_device.init(window, validation)) return false;
+    if (!m_device.init(window, validation)) {
+        m_device.shutdown();  // instancia y superficie que llegaran a crearse
+        return false;
+    }
     m_passes.init(m_device);
 
     // Cache de pipelines en disco: los arranques posteriores son mucho mas rapidos
