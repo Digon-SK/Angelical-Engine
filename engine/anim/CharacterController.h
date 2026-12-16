@@ -22,9 +22,16 @@ public:
     float stepHeight = 0.38f;
     float gravity = 16.0f;   // algo mas que 9.8: saltos cortos y secos, como en los juegos de la epoca
     float pushStrength = 900.0f;
+    // Agua honda: nivel al que quedan los pies al flotar (nivel del agua - profundidad de nado). Donde el fondo
+    // queda por debajo no se hace pie: el personaje flota (empuje + frenado del agua) en vez de caer.
+    // -1e30 = sin agua. 'floating' = nadando; para salir, el fondo tiene que subir 'floatExit' por encima.
+    float floatLevel = -1e30f;
+    float floatExit = 0.06f;
+    bool floating = false;
 
     void teleport(const dvec3& p) { position = p; m_vy = 0.0f; velocity = vec3(0.0f); }
     void jump(float speed) { if (grounded) { m_vy = speed; grounded = false; } }
+    void setVerticalSpeed(float v) { m_vy = v; }
     float verticalSpeed() const { return m_vy; }
 
     // desiredXZ: velocidad horizontal deseada en m/s (mundo)

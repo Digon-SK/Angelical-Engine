@@ -1,5 +1,6 @@
 #include "Resources.h"
 #include "Device.h"
+#include <algorithm>
 #include <cstring>
 
 namespace hz {
@@ -57,12 +58,13 @@ Image createImage(Device& device, const ImageDesc& desc, const char* name) {
     Image img;
     img.format = desc.format;
     img.extent = {desc.width, desc.height};
+    img.depth = std::max(desc.depth, 1u);
     img.layers = desc.layers;
     img.mips = desc.mips;
     VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    ii.imageType = VK_IMAGE_TYPE_2D;
+    ii.imageType = img.depth > 1 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
     ii.format = desc.format;
-    ii.extent = {desc.width, desc.height, 1};
+    ii.extent = {desc.width, desc.height, img.depth};
     ii.mipLevels = desc.mips;
     ii.arrayLayers = desc.layers;
     ii.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -78,7 +80,9 @@ Image createImage(Device& device, const ImageDesc& desc, const char* name) {
 
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.image = img.image;
-    vi.viewType = (desc.layers > 1 || desc.arrayView) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+    vi.viewType = img.depth > 1 ? VK_IMAGE_VIEW_TYPE_3D
+                  : (desc.layers > 1 || desc.arrayView) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
+                                                        : VK_IMAGE_VIEW_TYPE_2D;
     vi.format = desc.format;
     vi.subresourceRange = {VkImageAspectFlags(isDepthFormat(desc.format) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT),
                            0, desc.mips, 0, desc.layers};

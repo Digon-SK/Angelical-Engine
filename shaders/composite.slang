@@ -1,12 +1,13 @@
-// Composicion final (sobre fullscreen.slang): exposicion, tonemap, gradacion, filtros de epoca
+// Composicion final (sobre fullscreen.slang): gradacion y filtros de epoca. Sin HDR: la escena llega
+// en 8 bits ya expuesta y recortada en blanco (common.slang: toSceneTarget), como en PS2
 #include "post_common.slang"
-// tex0 = escena HDR, tex1 = bloom, tex2 = escena desenfocada, tex3 = profundidad
+// tex0 = escena (8 bits), tex1 = bloom, tex2 = escena desenfocada, tex3 = profundidad
 struct CompositeUBO {
-    float4 p0;  // exposicion, gamma, contraste, saturacion
+    float4 p0;  // - (1: la escena ya llega expuesta), gamma, contraste, saturacion
     float4 p1;  // brillo, intensidad bloom moderno, modo bloom, blur global
     float4 p2;  // dof activo, distancia de foco, rango, near
     float4 p3;  // vineta, aberracion cromatica, grano, tiempo
-    float4 p4;  // tonemapper, posterizado, dithering, contornos
+    float4 p4;  // -, posterizado, dithering, contornos
     float4 p5;  // ycbcr activo, matriz, ganancia luma, offset luma
     float4 p6;  // ganancia croma, offset Cb, offset Cr, rango limitado
     float4 p7;  // submuestreo croma, grosor contorno, -, intensidad bloom clasico
@@ -15,39 +16,12 @@ struct CompositeUBO {
     float4 p10; // filtro de color PS2: rgb = tinte, a = cantidad
     float4 p11; // filtro de color PS2: xy = desplazamiento diagonal (uv)
     float4 screen;  // tamano de salida (xy), texel de entrada (zw)
+    float4x4 reproject;  // (de los trails)
+    float4 p12;  // ICO: ganancia rgb ("HighLight Color"/128), w = difusion (alfa 40/128)
+    float4 p13;  // ICO: tinte de la copia desenfocada ((139,136,132)/128)
 };
 [[vk::binding(0, 1)]] ConstantBuffer<CompositeUBO> u;
 
-
-// --- Tonemappers ---
-float3 tmReinhard(float3 x) { return x / (1.0 + luminance(x)) * (1.0 + luminance(x) / 16.0); }
-float3 tmACES(float3 x) {  // ajuste de Narkowicz
-    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
-}
-float3 uc2(float3 x) {
-    const float A = 0.15, B = 0.50, C = 0.10, D = 0.20, E = 0.02, F = 0.30;
-    return ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - E / F;
-}
-float3 tmUncharted2(float3 x) { return uc2(x * 2.0) / uc2(float3(11.2)); }
-float3 tmAgX(float3 c) {  // aproximacion polinomica de AgX (base)
-    const float3x3 inset = float3x3(0.842479, 0.0423282, 0.0423756, 0.0784336, 0.878468, 0.0784336, 0.0792237, 0.0791661, 0.879142);
-    const float3x3 outset = float3x3(1.19688, -0.0528968, -0.0529716, -0.0980209, 1.15190, -0.0980435, -0.0990297, -0.0989612, 1.15107);
-    c = mul(c, inset);
-    c = clamp(log2(max(c, 1e-10)), -12.47393, 4.026069);
-    c = (c + 12.47393) / 16.5;
-    float3 x2 = c * c, x4 = x2 * x2;
-    c = 15.5 * x4 * x2 - 40.14 * x4 * c + 31.96 * x4 - 6.868 * x2 * c + 0.4298 * x2 + 0.1191 * c - 0.00232;
-    c = mul(c, outset);
-    return pow(max(c, 0.0), float3(2.2));  // AgX produce espacio de display: volvemos a lineal
-}
-float3 tonemap(float3 c) {
-    int t = int(u.p4.x);
-    if (t == 1) return tmReinhard(c);
-    if (t == 2) return tmACES(c);
-    if (t == 3) return tmUncharted2(c);
-    if (t == 4) return tmAgX(c);
-    return clamp(c, 0.0, 1.0);
-}
 
 // --- YCbCr ---
 float2 kCoeffs() {
@@ -91,10 +65,9 @@ float3 sceneColor(float2 uv) {
     return c;
 }
 
-// HDR lineal -> display (sin YCbCr)
+// escena lineal -> display (sin YCbCr)
 float3 toDisplay(float3 c) {
-    c *= u.p0.x;
-    c = tonemap(c);
+    c = saturate(c);
     // contraste alrededor del gris medio, saturacion, brillo
     float l = luminance(c);
     c = lerp(float3(l), c, u.p0.w);
@@ -162,9 +135,22 @@ float3 colourFilter(float2 uv, float3 c) {
     return softSat(c + add * c);
 }
 
+// Imagen de ICO (PS2), reconstruida de su ejecutable: todo en color de pantalla de 8 bits como lo
+// hace la GS. 1) "Post Effect 1": sprite con la copia desenfocada de la imagen, MODULATE por el
+// tinte (139,136,132)/128 y mezcla (Cs-Cd)*As+Cd con As = 40/128: difusion blanda que lava el
+// contraste y hace brillar el cielo y las paredes al sol. 2) "HighLight Color": la imagen se
+// redibuja sobre si misma con MODULATE (R,G,B)/128 y la GS recorta en 255: ganancia por canal que
+// quema las luces sin hombro (no hay tonemapper). Los dos productos se recortan como en 8 bits.
+float3 icoGrade(float2 uv, float3 c) {
+    float3 soft = saturate(moodGrade(toDisplay(tex2.Sample(uv).rgb)) * u.p13.rgb);
+    c = lerp(c, soft, u.p12.w);
+    return saturate(c * u.p12.rgb);
+}
+
 float3 displayColor(float2 uv) {
     float3 c = gradedColor(uv);
-    return int(u.p1.z) == 3 ? colourFilter(uv, c) : c;
+    int m = int(u.p1.z);
+    return m == 3 ? colourFilter(uv, c) : m == 4 ? icoGrade(uv, c) : c;
 }
 
 [shader("fragment")]

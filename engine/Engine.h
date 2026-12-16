@@ -5,6 +5,7 @@
 #include "core/JobSystem.h"
 #include "physics/ActiveRagdoll.h"
 #include "physics/PhysicsWorld.h"
+#include "physics/WaterSim.h"
 #include "platform/Input.h"
 #include "platform/Window.h"
 #include "render/Renderer.h"
@@ -41,6 +42,8 @@ public:
     Input input;
     Renderer renderer;
     PhysicsWorld physics;
+    WaterSim water;                   // oleaje: columnas de agua de Box3D alrededor de waterFocus
+    dvec3 waterFocus{0.0};            // la rejilla de agua sigue a este punto (el jugador)
     DayNightCycle dayNight;
     TimeCycle timeCycle;              // franjas horarias editables (assets/timecyc.dat)
     std::string iniPath = "engine.ini";

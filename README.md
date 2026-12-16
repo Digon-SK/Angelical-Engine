@@ -33,8 +33,8 @@ que dice qué le falta; si no queda ninguna, el motor no arranca.
 - Vulkan 1.2 (loader y driver).
 - Extensiones: `VK_KHR_swapchain` y `VK_KHR_fragment_shader_barycentric` (con `fragmentShaderBarycentric`).
 - Características: `multiDrawIndirect`, `drawIndirectFirstInstance`, `samplerAnisotropy`,
-  `fillModeNonSolid`, `textureCompressionBC` y `depthClamp`.
-- Formatos: `D32_SFLOAT` (profundidad muestreable) y `B10G11R11_UFLOAT` (color HDR con mezcla).
+  `fillModeNonSolid`, `textureCompressionBC`, `depthClamp` y `shaderClipDistance` (reflejo del agua).
+- Formatos: `D32_SFLOAT` (profundidad muestreable) y `B10G11R11_UFLOAT` (con mezcla; la escena ya va en 8 bits sRGB).
 - La capa de validación (`--validation`) exige tenerla instalada (Vulkan SDK); si falta, el motor no arranca.
 
 ## Arquitectura
@@ -473,7 +473,7 @@ ICO). El cielo y las nubes son cosas separadas.
 - **Cielo**: solo un degradado de 4 tonos elegidos en colores de pantalla: azul real en el cenit, azul vivo,
   horizonte azul claro y una franja blanquecina pegada al horizonte. Hay 5 paletas según la altura del
   sol (noche azul tinta, crepúsculo, atardecer naranja y violeta, mañana y mediodía) que se mezclan
-  entre sí. El shader invierte la exposición y el tonemapper del post, así que el cielo se ve con el
+  entre sí. El shader invierte la exposición (no hay tonemapper), así que el cielo se ve con el
   tono exacto de la paleta, con la saturación algo contenida (72 %). Encima van un resplandor ancho y
   suave alrededor del sol y de la luna, el disco solar, la luna con fases y las estrellas.
 - **Nubes**: son objetos aparte, dibujados después del cielo con su propio pipeline
@@ -487,29 +487,45 @@ ICO). El cielo y las nubes son cosas separadas.
   - Su color sale de la paleta de la hora (panza azulada, cara al sol blanca). Tapan el sol y las
     estrellas.
   - Las formas están en `assets/textures/clouds.ktx2`: un atlas de 8 nubes de 256×128 con mipmaps.
-- **Nubes "volumetricas"** (al volar alto): bancos de bruma que se atraviesan con la cámara libre o
-  desde las cumbres. Imitan las de los sandbox de PS2 de 2004. La técnica se estudió en gta-reversed
-  (`CClouds::VolumetricClouds*`), solo como referencia; el código y la textura son propios.
-  - No hay volumen de verdad. Cada nube es un asterisco de **tres planos perpendiculares** (uno
-    vertical de frente, uno horizontal y otro vertical de lado) con una nube del atlas del cielo.
-    Cada plano se vuelve transparente cuando se mira de canto (opacidad = |cos| del ángulo con la
-    mirada), así que desde cualquier lado se ve una bola de algodón y nunca una lámina.
-  - La simulación va en CPU (`engine/render/VolumetricClouds.cpp`) y se dibujan todas en un solo
-    draw instanciado (`shaders/vol_clouds.slang`), de lejos a cerca, con la
-    profundidad del monte pero sin escribirla.
-  - 180 huecos. Mientras la cámara se mueve nacen 30 racimos por segundo de 5 nubes encadenadas,
-    unos 200 m más allá del radio visible por delante. Cada racimo tiene su escala: de 20 a 500 m
-    de ancho y de 20 a 200 m de alto. Al acercarse aparecen con un fundido de 100 m y, al pasar del
-    radio, se borran.
-  - Al llegar (despegue, teletransporte) se llena de golpe todo el radio. No se siembran dentro
-    del monte. Derivan con el mismo viento que la capa alta.
-  - Solo existen por encima de una altura sobre el mar: al subir aparecen en 1,3 s y al bajar se
-    van igual. A unos metros de la cámara se abren, para no tapar la pantalla al cruzarlas.
-  - Color de la paleta de la hora: la copa al sol, la panza en sombra y un borde dorado a
-    contraluz. En la pantalla roban unos 0,07 ms de GPU.
-  - Claves en `[render]`: `vol_clouds` (true), `vol_cloud_density` (1 = 180 nubes),
-    `vol_cloud_distance` (600 m), `vol_cloud_altitude` (300 m) y `vol_cloud_wind` (3 m/s). Están
-    también en Ctrl+M › Efectos › Nubes volumétricas. Comparación: `docs/nubes_volumetricas.jpg`.
+- **Nubes volumétricas**: raymarching portado del ejemplo `realtime_volumetric_clouds.c` de
+  [CGL](https://github.com/Jaysmito101/cgl) (Jaysmito Mukherjee, licencia MIT; a su vez sobre el
+  método de Sebastian Lague). Es una capa fija del mundo entre el suelo y el techo: desde abajo se
+  ve por debajo y, al subir al monte o volar, se atraviesa.
+  - Ruido: al arrancar se generan en CPU, con varios hilos, las dos texturas 3D del compute shader
+    del ejemplo. La de forma es de 128³ (Perlin + fbm de Worley) y la de detalle de 64³ (fbm de
+    Worley). Único cambio: el Perlin se repite con la textura, para que no haya costura.
+  - Densidad, marcha de luz hacia el sol y fase Henyey-Greenstein doble, como en el ejemplo. La caja
+    del ejemplo (6 unidades de alto) es aquí la capa, así que 1 unidad = (techo − suelo) / 6 m y sus
+    parámetros valen lo mismo.
+  - Adaptaciones al motor:
+    - la luz es la del sol o la luna del frame;
+    - el ambiente del cielo rellena la sombra;
+    - la marcha hacia el sol no pasa de 12 unidades, el ancho de la caja del ejemplo;
+    - el inicio de la marcha tiene desfase por píxel;
+    - se aplica la niebla del horizonte.
+  - Diferencias con el ejemplo:
+    - el ejemplo trae `u_phaseParams` = (1, 1, 1, 1), que anula la fase. Aquí se usan los valores
+      de Lague: (0,83, 0,3, 0,8, 0,15);
+    - en el ejemplo, `u_lightAbsorptionTowardsSun` nunca se envía porque el uniform tiene otro
+      nombre. Aquí sí se usa, con su valor por defecto, 1.
+  - Se calculan a 1/4 de la resolución interna (`vol_cloud_half_res` = 1/2), después de lo opaco y
+    con su profundidad: las tapa el monte. Luego se reescalan respetando los bordes y se mezclan
+    sobre la imagen de la escena antes del post. Cuestan unos 0,25-0,3 ms de GPU (RX 6600, 1600×900).
+  - Código: `engine/render/VolumetricClouds.cpp` y `shaders/vol_clouds.slang`.
+  - Claves en `[render]`, con los nombres y valores del ejemplo: `vol_cloud_scale` (0,3; el ejemplo usa 1,
+    pensado para una caja vista de cerca: en el cielo da copos de unos 500 m),
+    `vol_cloud_threshold` (0,65), `vol_cloud_density` (64), `vol_cloud_height_factor` (2),
+    `vol_cloud_detail_scale` (1), `vol_cloud_absorb_cloud` (1), `vol_cloud_absorb_sun` (1),
+    `vol_cloud_steps` (48; el ejemplo usa 100) y `vol_cloud_light_steps` (6; el ejemplo usa 20).
+  - **Luz por vértices** (`vol_cloud_vertex_light`, sí): como los modelos de la época, la luz de la
+    nube (marcha hacia el sol + ambiente) no se calcula en cada paso del rayo sino en una red de puntos
+    fijos de la nube, cada `vol_cloud_light_grid` m (280) en horizontal y 9 niveles en vertical, y se
+    interpola entre ellos. Se notan facetas suaves, como un modelo sombreado por vértices; cuesta unos
+    0,15 ms en total. `vol_cloud_brightness` (0,45) es el albedo de la nube: escala la luz del sol y
+    del cielo (1 = pared blanca al sol).
+  - Del motor: `vol_clouds`, `vol_cloud_base` (520 m), `vol_cloud_top` (1350 m),
+    `vol_cloud_ambient` (0,5), `vol_cloud_distance` (22 000 m), `vol_cloud_wind` (6 m/s) y
+    `vol_cloud_half_res`. Todas están en Ctrl+M › Efectos › Nubes volumétricas.
 - **Niebla**: tiene el color del horizonte pintado en el rumbo de cada objeto, así el paisaje lejano se
   funde con el cielo que tiene detrás, sin raya. Suma dos capas:
   - Niebla en altura: densidad 0,00036 y caída 0,0016.
@@ -533,10 +549,12 @@ Como el `timecyc` de los sandbox de la época: una tabla de franjas horarias con
 la escena; entre franjas se interpola linealmente (con vuelta de medianoche). La posición del sol y
 de la luna sigue siendo astronómica; el timecyc solo decide los colores (`engine/world/TimeCycle`).
 - Archivo: `assets/timecyc.dat` (otra ruta con `world.timecyc` en `engine.ini`). Una línea por
-  franja, 38 números: hora · sol/luna (luz directa, lineal HDR) · ambiente del cielo · ambiente del
+  franja, 47 números: hora · sol/luna (luz directa, lineal; × exposición = color en pantalla) · ambiente del cielo · ambiente del
   suelo · niebla · exposición · densidad de niebla (×) · cielo pintado (arriba, medio, horizonte,
   banda, nube con luz, nube en sombra; sRGB) · tinte del filtro PS2 (× `post.vc_tint`) · cantidad
-  del filtro (× `post.vc_glow`) · trails (× `post.trail_persistence`). `enabled = 0` lo desactiva.
+  del filtro (× `post.vc_glow`) · trails (× `post.trail_persistence`) ·
+  color del agua (honda, tinte de lo sumergido, tinte del reflejo; sRGB). Las líneas de 38 números de
+  antes siguen valiendo: toman el agua de fábrica. `enabled = 0` lo desactiva.
 - Si no existe, el juego genera 24 franjas (una por hora) con los valores del cielo físico, que se
   ven igual que antes. Se edita y se guarda en el juego con el menú de depuración.
 
@@ -553,7 +571,8 @@ de la luna sigue siendo astronómica; el timecyc solo decide los colores (`engin
   borde suave del follaje (`render.foliage_soft_edge`).
 - **Timecyc**: elegir la franja (el reloj se para en su hora, así se ve exactamente esa fila),
   cambiar su hora, añadir una franja en la hora del juego, borrarla, copiar la anterior o
-  restaurarla desde el cielo físico, y editar todos sus colores. Cada color tiene una fila de
+  restaurarla desde el cielo físico, y editar todos sus colores, también los del agua (con una acción
+  para copiar el agua de una franja a todas y otra para volver a la de fábrica). Cada color tiene una fila de
   intensidad (escala los tres canales) y una por canal. Al cerrar el menú el reloj vuelve a correr.
 - **Guardar**: los efectos se escriben en el `engine.ini` cargado cambiando solo esas claves (los
   comentarios y el resto del archivo se respetan); el timecyc, en `assets/timecyc.dat`. Ambos se
@@ -566,7 +585,21 @@ de la luna sigue siendo astronómica; el timecyc solo decide los colores (`engin
 - Bloom **moderno**: cadena de 6 mips, downsample de 13 muestras con media de Karis, upsample con filtro tienda.
 - Bloom **clásico**: umbral de brillo a ¼ de resolución + desenfoque gaussiano separable.
 - Blur gaussiano y Kawase, profundidad de campo.
-- Tonemappers: lineal, Reinhard, ACES, Uncharted 2, AgX.
+- **Sin HDR ni tonemapper**, como en PS2: la escena se pinta en `R8G8B8A8_SRGB` (`caps.hdrFormat`, el
+  nombre se queda por historia) y cada shader de escena escribe `toSceneTarget(c)` = color × exposición
+  de la hora (`frame.skyHorizon.w`), así que lo que pasa de blanco se corta al escribir, en 8 bits.
+  El post no tiene exposición ni curva: solo satura. `displayToScene` deshace la exposición para los
+  colores que se eligen en pantalla (cielo pintado). La exposición del timecyc está ajustada para eso
+  (mediodía 0,074).
+- **Gradación de ICO** (`post.bloom = 4`, la de "Sexta generación"). Sale de estudiar el ejecutable
+  de ICO (PS2) y sus ajustes por escenario; no hay código suyo:
+  - **difusión**: la imagen se mezcla con una copia desenfocada y tintada (`post.ico_diffusion` =
+    40/128, `post.ico_tint_r/g/b` = 139/136/132 ÷ 128), el "Post Effect 1" de sus escenarios de
+    exterior;
+  - **ganancia por canal** (`post.ico_gain_r/g/b` = 149/149/140 ÷ 128, su "HighLight Color"): la
+    imagen se vuelve a dibujar multiplicada por ese color y se recorta en blanco;
+  - su realimentación del fotograma anterior (Feedback 2, 64/128) son los trails a 0,25;
+  - no toca saturación ni gamma: ICO no lo hace. Menú Ctrl+M › Efectos › ICO.
 - Gamma, contraste, saturación y brillo.
 - **YCbCr**: matrices BT.601/709/2020, ganancia/offset de luma, ganancia de croma, desplazamientos Cb/Cr,
   rango limitado (16–235) y submuestreo de croma 4:2:0.
@@ -603,8 +636,8 @@ de la luna sigue siendo astronómica; el timecyc solo decide los colores (`engin
     color cambiaba con los FPS y con la escala de render. Ahora una imagen quieta sale idéntica.
   - Claves: `post.trail_persistence` (0,22), `post.trail_tint_r/g/b` y `post.trails_reproject`
     (menú Ctrl+M › Efectos › Trails › "Seguir a la cámara").
-- **Gradación lúgubre y fría** (`moodGrade` en `shaders/composite.slang`), activa en los estilos
-  "Sexta generación" y "PS2 clásico". Toma el aire apagado de ICO / Shadow of the Colossus, pero
+- **Gradación lúgubre y fría** (`moodGrade` en `shaders/composite.slang`), activa en "PS2 clásico"
+  (en "Sexta generación" `post.mood` = 0: manda la gradación de ICO). Toma el aire apagado de ICO / Shadow of the Colossus, pero
   hacia el frío:
   - la penumbra pierde color, y los colores muy vivos (cielo cobalto, verde lima) se comprimen
     más que los ya apagados;
@@ -615,6 +648,61 @@ de la luna sigue siendo astronómica; el timecyc solo decide los colores (`engin
     algo de grano.
   - Claves en `engine.ini`: `post.mood` (0-1), `post.mood_cool`, `post.mood_fade`,
     `post.mood_gamma` y `post.mood_desat`.
+
+## Agua (la del estanque del molino de ICO)
+`shaders/water.slang` repite la cuenta con la que ICO pinta el estanque del molino; las olas las calcula
+Box3D (`engine/physics/WaterSim`). Vale para toda el agua: mar, lagos, ríos, fosos y estanques.
+
+**Dibujo.** Dos pasadas de la misma malla, en celdas de 0,5 m, mezcladas en el espacio de la pantalla (gamma):
+1. Lo que hay debajo: la escena ya dibujada sin el agua, copiada a media resolución (`m_refrColor`),
+   desplazada en cada vértice por la altura de la ola (altura × 0,3 / profundidad de vista) y
+   multiplicada por un tinte.
+2. El reflejo: la escena reflejada a media resolución y con un 0,8 de zoom, desplazada según la normal de la
+   ola y sumada a la mitad.
+
+- Los desvíos se calculan en las esquinas de cada triángulo y se interpolan en recta: por eso lo reflejado
+  se quiebra en zigzag en vez de ondularse.
+- El fondo del estanque de ICO es casi negro. Aquí el suelo mojado se oscurece y se funde con la hondura
+  hacia el color del agua honda; un cuerpo sumergido conserva su color (`refractDepth` distingue uno de otro).
+- El reflejo lleva las nubes pintadas (`clouds.slang`), no las volumétricas, que son un efecto de pantalla.
+- **Colores**: los tres (agua honda, tinte de lo sumergido y del reflejo) salen del timecyc, por franja
+  horaria. De fábrica son los de ICO.
+- **Reflejo plano**: `Renderer::chooseReflectionPlane` elige el agua más cercana al jugador (hasta 40 m); si
+  no la hay, la más cercana por debajo de la cámara o el mar. Solo hay un plano por fotograma: el agua a
+  otro nivel refleja el cielo. La matriz de espejo va delante de `viewProj` en un FrameUBO propio
+  (`reflectInfo.x` = 1), lo de debajo del agua se recorta con `SV_ClipDistance` y el viewport va sin
+  invertir, así sirven los mismos pipelines. `render.water_reflections = 0` lo quita y
+  `render.water_reflection_scale` cambia su resolución.
+- **Efectos** (`water_fx.slang`, sprites que suman luz): abanicos de arcos de las brazadas, corona y
+  penacho de las caídas y gotas.
+- El estilo Graphic mantiene su agua plana en bandas, sin la malla cercana ni los efectos.
+
+**Oleaje con Box3D** (`WaterSim`). El agua son columnas: cuerpos dinámicos que solo pueden subir y bajar,
+unidos a sus vecinas por fuerzas. Hay dos rejillas de 64 × 64, cada una en su propio mundo de Box3D, que
+siguen al jugador:
+- **Cercana** (0,5 m por columna, 32 m de lado): el temblor continuo de ICO y las ondas de lo que se mueve
+  en el agua. `push` la empuja con cada parte del cuerpo (`Samurai::stirWater`), `impact` es el golpe de una
+  caída y `floatBox` hace flotar las cajas y las empuja de vuelta.
+- **Mar de fondo** (4 m por columna, 256 m de lado): tres trenes de olas (58, 34 y 23 m) que empuja el
+  viento; en lo somero el fondo los apaga. Va a la mitad de pasos, interpolado.
+- El medio está ajustado para que las ondas de una caída se parezcan a las de ICO en amplitud (±30 %) y
+  velocidad del frente (1,8 m/s). ICO las saca de una fórmula; aquí salen de la física, así que rebotan en
+  las orillas y se cruzan.
+- El personaje y las cajas suben y bajan con la superficie (`WaterSim::offset`).
+- Coste (RX 6600, 1600×900): 0,7 ms de CPU por paso de física (60 por segundo) en un foso y
+  1,1 ms en el mar; en la GPU, 0,2–0,5 ms el agua y 0,2–0,8 ms el reflejo. `HZ_GPU_PROF=1` lo escribe en el log
+  ("CPU agua").
+
+- **Física** (`CharacterController::floatLevel`, `Samurai`), con los umbrales de ICO escalados de su
+  chico a 1,75 m:
+  - desde 0,24 m de agua se está "en el agua": gotas al correr y ondas; cuanto más hondo, más lento
+    (hasta la mitad con el agua por el pecho);
+  - desde 1,32 m (sale por debajo de 1,26 m) no se hace pie: el personaje flota con el pecho a ras de
+    agua, empujado hacia arriba y frenado por el agua (una caída se hunde y vuelve a salir). Nada a
+    braza (1,15 m/s, 1,75 esprintando), sin espada, guardia, saltos ni esquivas;
+  - caer al agua honda no hace daño; al caer salpica más cuanto más rápido.
+  - El nivel del agua es el de lagos, ríos y parajes (`TerrainGenerator::waterLevel`) y, si no hay, el mar.
+- Pruebas: `HZ_PLAYER_AT=lon,lat[,rumbo[,altura]]` pone al jugador en ese punto aunque sea agua; con altura, cae desde ahí.
 
 ## Box3D
 Versión v0.1.0 en doble precisión. La física corre a 60 Hz fijos con acumulador, y las transformaciones

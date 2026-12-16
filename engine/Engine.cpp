@@ -101,6 +101,7 @@ int Engine::run(Application& app, int argc, char** argv) {
                     "(Vulkan 1.2 y las caracteristicas obligatorias). El registro indica que falta.");
     }
     physics.init(terrain);
+    water.init(terrain);
     foliage.init(terrain, tp.seed);
     foliageFar.init(terrain, tp.seed ^ 0x5bd1e995u, 512.0f);
     // arboles, rocas y gigantes hacen sombra en el prelight horneado
@@ -161,7 +162,21 @@ int Engine::run(Application& app, int argc, char** argv) {
         m_prof[1] += lap();
         physics.updateTerrainColliders(physicsFocus);
         m_prof[2] += lap();
-        physics.update(dt, [&](float h) { app.onFixedUpdate(*this, h); });
+        physics.update(dt, [&](float h) {
+            app.onFixedUpdate(*this, h);
+            if (settings.water) water.step(h, waterFocus);
+        });
+        water.frame(physics.paused ? 0.0f : dt, physics.alpha());
+        renderer.setWaterData(water.gpuData());
+        if (static const bool prof = std::getenv("HZ_GPU_PROF") != nullptr; prof && settings.water) {
+            static double acc = 0.0, peak = 0.0, since = 0.0;
+            static int n = 0;
+            acc += water.stats().stepMs, peak = std::max(peak, double(water.stats().stepMs)), since += dt, ++n;
+            if (since > 2.0) {
+                HZ_INFO("CPU agua (Box3D): %.3f ms por paso, maximo %.3f, %u columnas", acc / n, peak, water.stats().columns);
+                acc = peak = since = 0.0, n = 0;
+            }
+        }
         m_prof[3] += lap();
         app.onRender(*this);
         debugMenu.draw(*this);
@@ -212,6 +227,7 @@ int Engine::run(Application& app, int argc, char** argv) {
     app.onShutdown(*this);
     foliage.shutdown(&physics);
     foliageFar.shutdown(&physics);
+    water.shutdown();
     physics.shutdown();
     renderer.shutdown();
     window.destroy();

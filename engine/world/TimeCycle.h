@@ -12,6 +12,13 @@ struct PaintedSky {
 // Paleta del cielo pintado segun la elevacion del sol (seno): la que usa el ciclo fisico
 PaintedSky paintedSkyForElevation(float sunElevation);
 
+// Color del agua (pantalla, sRGB). Los valores de fabrica son los del estanque del molino de ICO
+struct WaterColors {
+    vec3 deep{0.115f, 0.122f, 0.105f};  // color del agua honda (x la luz de la hora)
+    vec3 tint{0.75f, 0.8125f, 0.9375f}; // multiplica lo que se ve a traves: el fondo, un cuerpo sumergido
+    vec3 reflection{0.5f};              // multiplica el reflejo
+};
+
 // Una franja horaria del ciclo de tiempo (como una fila del timecyc de los sandbox de la epoca)
 struct TimeCycleKey {
     float hour = 12.0f;
@@ -25,6 +32,7 @@ struct TimeCycleKey {
     vec3 filterTint{1.0f};                 // filtro de color PS2 (bloom VC): multiplica post.vc_tint
     float filterAmount = 1.0f;             // multiplicador de post.vc_glow
     float trails = 1.0f;                   // multiplicador de post.trail_persistence
+    WaterColors water;
 };
 
 // Ciclo de tiempo editable: N franjas horarias con todos los colores de la escena; entre franjas
@@ -32,7 +40,8 @@ struct TimeCycleKey {
 // por franja. Si no existe se genera muestreando el cielo fisico (DayNightCycle).
 class TimeCycle {
 public:
-    static constexpr int kFloatsPerKey = 38;
+    static constexpr int kFloatsPerKey = 47;
+    static constexpr int kFloatsWithoutWater = 38;  // archivos de antes del color del agua: toman el de fabrica
 
     bool enabled = true;
     std::vector<TimeCycleKey> keys;  // ordenadas por hora

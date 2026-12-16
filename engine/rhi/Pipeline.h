@@ -41,7 +41,8 @@ private:
     std::unordered_map<RenderPassKey, VkRenderPass, RenderPassKeyHash> m_cache;
 };
 
-enum class BlendMode { None, Alpha, Additive };
+// Premultiplied: rgb ya multiplicado por alfa (src*1 + dst*(1-a)); deja sumar luz encima de una base translucida
+enum class BlendMode { None, Alpha, Additive, Premultiplied };
 
 struct GraphicsPipelineDesc {
     VkShaderModule vertex = VK_NULL_HANDLE;

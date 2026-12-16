@@ -9,6 +9,7 @@ namespace hz {
 struct PostUBO {
     vec4 p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, screen;
     mat4 reproject;  // trailsMain (shaders/post.slang)
+    vec4 p12, p13;   // ICO: ganancia rgb + difusion, tinte de la difusion (composite.slang)
 };
 constexpr VkFormat kHistoryFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 
@@ -237,7 +238,8 @@ void PostProcess::record(VkCommandBuffer cmd, u32 frameIndex, const PostSettings
     auto ext = [](const Target& t) { return t.image.extent; };
     auto texel = [](const Target& t) { return vec2(1.0f / float(t.image.extent.width), 1.0f / float(t.image.extent.height)); };
     const vec2 inTexel(1.0f / float(m_inW), 1.0f / float(m_inH));
-    const float exposure = fp.exposure * std::exp2(s.exposureBias);
+    // sin HDR: la escena ya llega expuesta y recortada (common.slang: toSceneTarget)
+    const float exposure = 1.0f;
 
     // --- Bloom
     if (s.bloom == BloomMode::Modern) {
@@ -259,7 +261,7 @@ void PostProcess::record(VkCommandBuffer cmd, u32 frameIndex, const PostSettings
     }
 
     // --- Desenfoque global / profundidad de campo
-    if (s.blurAmount > 0.0f || s.depthOfField) {
+    if (s.blurAmount > 0.0f || s.depthOfField || (s.bloom == BloomMode::Ico && s.icoDiffusion > 0.0f)) {
         vec2 t = texel(m_blurA);
         if (s.kawaseBlur) {
             pass(cmd, m_hdrPass, m_blurA.fb, ext(m_blurA), m_kawase, m_setBlurHdr, vec4(inTexel, 0, 0));
@@ -280,7 +282,7 @@ void PostProcess::record(VkCommandBuffer cmd, u32 frameIndex, const PostSettings
     u.p1 = vec4(s.brightness, s.bloomIntensity, float(int(s.bloom)), s.blurAmount);
     u.p2 = vec4(s.depthOfField ? 1.0f : 0.0f, s.dofFocusDistance, std::max(s.dofRange, 0.1f), fp.nearPlane);
     u.p3 = vec4(s.vignette, s.chromaticAberration, s.filmGrain, std::fmod(fp.time, 1000.0f));
-    u.p4 = vec4(float(int(s.tonemapper)), float(s.posterizeLevels), s.dithering ? 1.0f : 0.0f, s.outlines ? 1.0f : 0.0f);
+    u.p4 = vec4(0.0f, float(s.posterizeLevels), s.dithering ? 1.0f : 0.0f, s.outlines ? 1.0f : 0.0f);
     u.p5 = vec4(s.ycbcrGrading ? 1.0f : 0.0f, float(int(s.ycbcrMatrix)), s.lumaGain, s.lumaOffset);
     u.p6 = vec4(s.chromaGain, s.cbOffset, s.crOffset, s.limitedRange ? 1.0f : 0.0f);
     u.p7 = vec4(s.chromaSubsampling ? 1.0f : 0.0f, s.outlineThickness, s.paperGrain ? 1.0f : 0.0f, s.bloomLegacyIntensity);
@@ -291,12 +293,14 @@ void PostProcess::record(VkCommandBuffer cmd, u32 frameIndex, const PostSettings
         const float px = s.vcOffset * float(m_inH) / 448.0f;
         u.p11 = vec4(px * inTexel.x, px * inTexel.y, 0.0f, 0.0f);
     }
+    u.p12 = vec4(s.icoGain[0], s.icoGain[1], s.icoGain[2], s.icoDiffusion);
+    u.p13 = vec4(s.icoTint[0], s.icoTint[1], s.icoTint[2], 0.0f);
     u.screen = vec4(float(m_inW), float(m_inH), inTexel.x, inTexel.y);
     u.reproject = fp.reproject;
     std::memcpy(m_ubos[frameIndex].mapped, &u, sizeof(u));
     vmaFlushAllocation(m_device->allocator(), m_ubos[frameIndex].allocation, 0, sizeof(u));
 
-    VkDescriptorSet compSet = m_setComposite[std::clamp(int(s.bloom), 0, 3)];
+    VkDescriptorSet compSet = m_setComposite[s.bloom == BloomMode::Ico ? 0 : std::clamp(int(s.bloom), 0, 3)];
     VkExtent2D outExt{m_outW, m_outH}, inExt{m_inW, m_inH};
     const vec2 outTexel(1.0f / float(m_inW), 1.0f / float(m_inH));  // la pasada final lee imagenes internas
     // 1) gradacion una vez por pixel (pc.a.w = 1: solo gradar)

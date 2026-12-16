@@ -1,4 +1,5 @@
 #include "Renderer.h"
+#include "physics/WaterSim.h"
 #include "MeshBuilder.h"
 #include <chrono>
 #include <cstdlib>
@@ -55,6 +56,8 @@ bool Renderer::init(Window& window, RenderSettings& settings, std::shared_ptr<co
     sk.depth = caps.depthFormat;
     sk.depthLoad = VK_ATTACHMENT_LOAD_OP_CLEAR;
     m_scenePass = m_passes.get(sk);
+    sk.colorLoad = sk.depthLoad = VK_ATTACHMENT_LOAD_OP_LOAD;  // segunda parte de la escena: el agua y lo que va tras ella
+    m_sceneLoadPass = m_passes.get(sk);
     RenderPassKey shk;
     shk.depth = caps.depthFormat;
     shk.depthLoad = VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -75,9 +78,13 @@ bool Renderer::init(Window& window, RenderSettings& settings, std::shared_ptr<co
                            .add(11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT) // tarjetas de alta resolucion
                            .add(12, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT) // mascara de suelo
                            .add(13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_ALL_GRAPHICS) // ruido (rejilla de valores)
+                           .add(14, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT) // reflejo plano del agua
+                           .add(15, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)  // columnas de agua (WaterSim)
+                           .add(16, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT) // escena sin agua (refraccion)
+                           .add(17, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT) // su profundidad
                            .build(m_device);
     m_sceneLayout = createPipelineLayout(m_device, {m_sceneSetLayout}, sizeof(mat4), VK_SHADER_STAGE_VERTEX_BIT);
-    m_scenePool.init(m_device, 8);
+    m_scenePool.init(m_device, 8);  // por frame en vuelo: el conjunto de la escena y el del reflejo
     m_shadowSampler = createSampler(m_device, VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, 1.0f, true,
                                     VK_COMPARE_OP_LESS_OR_EQUAL);
 
@@ -112,11 +119,16 @@ bool Renderer::init(Window& window, RenderSettings& settings, std::shared_ptr<co
         f.ubo = createBuffer(m_device, sizeof(FrameUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, MemoryUsage::CpuToGpu, "FrameUBO");
         f.nodes = createBuffer(m_device, sizeof(vec4) * 2 * maxNodes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUsage::CpuToGpu,
                                "TerrainNodes");
-        f.indirect = createBuffer(m_device, sizeof(VkDrawIndexedIndirectCommand) * maxNodes * 5, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+        // vistas: principal + 4 cascadas + reflejo del agua
+        f.indirect = createBuffer(m_device, sizeof(VkDrawIndexedIndirectCommand) * maxNodes * 6, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
                                   MemoryUsage::CpuToGpu, "TerrainIndirect");
-        f.instances = createBuffer(m_device, sizeof(GpuInstance) * (m_maxInstances + kVolCloudMax), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        f.instances = createBuffer(m_device, sizeof(GpuInstance) * m_maxInstances, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                    MemoryUsage::CpuToGpu, "Instances");
+        f.water = createBuffer(m_device, sizeof(vec4) * WaterSim::kGpuVec4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUsage::CpuToGpu, "WaterSim");
+        std::memset(f.water.mapped, 0, sizeof(vec4) * WaterSim::kGpuVec4);
         f.set = m_scenePool.allocate(m_sceneSetLayout);
+        f.reflUbo = createBuffer(m_device, sizeof(FrameUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, MemoryUsage::CpuToGpu, "FrameUBOReflejo");
+        f.reflSet = m_scenePool.allocate(m_sceneSetLayout);
     }
 
     m_meshes.init(m_device);
@@ -127,6 +139,7 @@ bool Renderer::init(Window& window, RenderSettings& settings, std::shared_ptr<co
     m_prelight.init(m_device, terrain);
     m_terrain.init(m_device, std::move(terrain), settings, u32(m_frames.size()));
     m_post.init(m_device, m_passes, caps.hdrFormat, m_swapchain.format(), u32(m_frames.size()), m_pipelineCache);
+    m_volClouds.init(m_device, m_passes, caps.hdrFormat, m_sceneSetLayout, m_pipelineCache);
     m_ui.init(m_device, m_post.outputRenderPass(), u32(m_frames.size()), m_pipelineCache);
 
     createShadowMaps();
@@ -263,7 +276,14 @@ static Image loadTextureArray(Device& device, const std::string& path, const cha
 void Renderer::createSurfaceTextures() {
     const std::string extra = privateDir() + "/textures/";
     u32 base = 0, hiBase = 0;
-    m_surfaceTex = loadTextureArray(m_device, m_settings->surfaceTextures, "SurfaceTextures", m_surfaceLayers, true,
+    // Sustituto local del array (placeholders de prueba que no se distribuyen): privado/textures/surfaces.ktx2,
+    // mismo orden de capas que el de assets
+    std::string surfacePath = m_settings->surfaceTextures;
+    if (std::ifstream(extra + "surfaces.ktx2").good()) {
+        surfacePath = extra + "surfaces.ktx2";
+        HZ_INFO("SurfaceTextures: array privado (%s)", surfacePath.c_str());
+    }
+    m_surfaceTex = loadTextureArray(m_device, surfacePath, "SurfaceTextures", m_surfaceLayers, true,
                                     extra + "surfaces_extra.ktx2", &base);
     if (m_surfaceLayers <= 1) HZ_WARN("Sin texturas de superficie: se usa solo color de vertice");
     m_surfaceSampler = createSampler(m_device, VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_REPEAT, m_settings->textureAnisotropy);
@@ -314,8 +334,10 @@ void Renderer::setGroundMask(double minX, double minZ, float texel, u32 w, u32 h
                                "GroundMask");
     uploadTexture(m_device, m_groundMask, rgba.data(), VkDeviceSize(w) * h * 4);
     m_groundMaskParams = vec4(float(minX), float(minZ), 1.0f / (float(w) * texel), 1.0f / (float(h) * texel));
-    for (FrameData& f : m_frames)
+    for (FrameData& f : m_frames) {
         DescriptorWriter().image(12, m_groundMask.view, m_mapSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL).update(m_device, f.set);
+        DescriptorWriter().image(12, m_groundMask.view, m_mapSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL).update(m_device, f.reflSet);
+    }
 }
 
 // Atlas de nubes (assets/textures/clouds.ktx2, tools/bake_sky.py): 8 nubes recortadas de una foto,
@@ -389,8 +411,42 @@ void Renderer::createShadowMaps() {
             .image(11, m_cardTex.view, m_surfaceSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
             .image(12, m_groundMask.view, m_mapSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
             .image(13, m_noiseTex.view, m_noiseSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            .buffer(15, f.water.buffer, 0, VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
             .update(m_device, f.set);
+        // la pasada del reflejo: lo mismo con su propio FrameUBO; en el hueco del reflejo, el ruido (no se lee)
+        DescriptorWriter()
+            .buffer(0, f.reflUbo.buffer, 0, sizeof(FrameUniforms), VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+            .image(1, m_shadowMap.view, m_shadowSampler, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+            .buffer(2, f.nodes.buffer, 0, VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+            .buffer(3, f.instances.buffer, 0, VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+            .image(4, m_mapColor.view, m_mapSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            .image(5, m_mapHeight.view, m_mapSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            .image(6, m_surfaceTex.view, m_surfaceSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            .image(7, m_skyTex.view, m_skySampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            .image(8, m_prelight.texture().view, m_prelight.sampler(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            .buffer(9, m_matfx.table(), 0, VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+            .image(10, m_matfx.envTexture().view, m_matfx.envSampler(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            .image(11, m_cardTex.view, m_surfaceSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            .image(12, m_groundMask.view, m_mapSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            .image(13, m_noiseTex.view, m_noiseSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            .image(14, m_noiseTex.view, m_noiseSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            .buffer(15, f.water.buffer, 0, VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+            .image(16, m_noiseTex.view, m_noiseSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            .image(17, m_noiseTex.view, m_noiseSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            .update(m_device, f.reflSet);
     }
+    writeReflectionDescriptors();
+}
+
+// bindings 14, 16 y 17 del conjunto de la escena: reflejo y escena sin agua (se rehacen con la resolucion)
+void Renderer::writeReflectionDescriptors() {
+    if (!m_reflColor.view) return;
+    for (FrameData& f : m_frames)
+        DescriptorWriter()
+            .image(14, m_reflColor.view, m_reflSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            .image(16, m_refrColor.view, m_reflSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            .image(17, m_refrDepth.view, m_noiseSampler, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+            .update(m_device, f.set);
 }
 
 void Renderer::destroyShadowMaps() {
@@ -411,11 +467,13 @@ void Renderer::createSceneTargets() {
     m_internalH = std::max(1u, u32(float(out.height) * scale));
     const DeviceCaps& caps = m_device.caps();
     m_hdr = createImage(m_device,
-                        {caps.hdrFormat, m_internalW, m_internalH, 1, 1, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT},
+                        {caps.hdrFormat, m_internalW, m_internalH, 1, 1,
+                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT},
                         "SceneHDR");
     m_depth = createImage(
         m_device,
-        {caps.depthFormat, m_internalW, m_internalH, 1, 1, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT},
+        {caps.depthFormat, m_internalW, m_internalH, 1, 1,
+         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT},
         "SceneDepth");
     VkImageView atts[2] = {m_hdr.view, m_depth.view};
     VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
@@ -426,7 +484,39 @@ void Renderer::createSceneTargets() {
     fi.height = m_internalH;
     fi.layers = 1;
     VK_CHECK(vkCreateFramebuffer(m_device.handle(), &fi, nullptr, &m_sceneFb));
+    {   // reflejo del agua: mismos formatos que la escena (mismo render pass y pipelines), menos resolucion
+        const float rs = std::clamp(m_settings->waterReflectionScale, 0.125f, 1.0f);
+        m_reflW = std::max(1u, u32(float(m_internalW) * rs));
+        m_reflH = std::max(1u, u32(float(m_internalH) * rs));
+        m_reflColor = createImage(m_device, {caps.hdrFormat, m_reflW, m_reflH, 1, 1, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT},
+                                  "WaterReflection");
+        m_reflDepth = createImage(m_device, {caps.depthFormat, m_reflW, m_reflH, 1, 1, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT},
+                                  "WaterReflectionDepth");
+        VkImageView ra[2] = {m_reflColor.view, m_reflDepth.view};
+        fi.pAttachments = ra;
+        fi.width = m_reflW;
+        fi.height = m_reflH;
+        VK_CHECK(vkCreateFramebuffer(m_device.handle(), &fi, nullptr, &m_reflFb));
+        // escena sin agua a media resolucion, como la copia del framebuffer de ICO (256 de 512)
+        m_refrW = std::max(1u, m_internalW / 2), m_refrH = std::max(1u, m_internalH / 2);
+        m_refrColor = createImage(m_device, {caps.hdrFormat, m_refrW, m_refrH, 1, 1, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT},
+                                  "WaterRefraction");
+        m_refrDepth = createImage(m_device, {caps.depthFormat, m_internalW, m_internalH, 1, 1, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT},
+                                  "WaterRefractionDepth");
+        // hasta la primera pasada de reflejo la imagen ya esta en el layout que lee el agua
+        m_device.immediateSubmit([&](VkCommandBuffer cmd) {
+            imageBarrier(cmd, m_reflColor.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
+                         VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            imageBarrier(cmd, m_refrColor.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
+                         VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        });
+        if (!m_reflSampler) m_reflSampler = createSampler(m_device, VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+        writeReflectionDescriptors();
+    }
     m_post.resize(m_internalW, m_internalH, out.width, out.height, m_hdr.view, m_depth.view);
+    m_volHdrView = m_hdr.view;
+    m_volDepthView = m_depth.view;
+    m_volClouds.resize(m_internalW, m_internalH, m_settings->volClouds.halfResolution ? 2 : 4, m_hdr.view, m_depth.view);
     m_stats.internalWidth = m_internalW;
     m_stats.internalHeight = m_internalH;
 }
@@ -434,6 +524,13 @@ void Renderer::createSceneTargets() {
 void Renderer::destroySceneTargets() {
     if (m_sceneFb) vkDestroyFramebuffer(m_device.handle(), m_sceneFb, nullptr);
     m_sceneFb = VK_NULL_HANDLE;
+    if (m_reflFb) vkDestroyFramebuffer(m_device.handle(), m_reflFb, nullptr);
+    m_reflFb = VK_NULL_HANDLE;
+    destroyImage(m_device, m_reflColor);
+    destroyImage(m_device, m_reflDepth);
+    destroyImage(m_device, m_refrColor);
+    destroyImage(m_device, m_refrDepth);
+    m_volClouds.destroyTargets();
     destroyImage(m_device, m_hdr);
     destroyImage(m_device, m_depth);
 }
@@ -491,7 +588,6 @@ void Renderer::createPipelines() {
     VkShaderModule fullVs = sh("fullscreen.vert.spv"), skyFs = sh("sky.frag.spv");
     VkShaderModule waterVs = sh("water.vert.spv"), waterFs = sh("water.frag.spv");
     VkShaderModule cloudVs = sh("clouds.vert.spv"), cloudFs = sh("clouds.frag.spv");
-    VkShaderModule volCloudVs = sh("vol_clouds.vert.spv"), volCloudFs = sh("vol_clouds.frag.spv");
 
     GraphicsPipelineDesc t;
     t.layout = m_sceneLayout;
@@ -600,22 +696,24 @@ void Renderer::createPipelines() {
     clouds.blend = BlendMode::Alpha;
     m_cloudPipe = createGraphicsPipeline(m_device, clouds, m_pipelineCache);
 
-    // nubes "volumetricas": tres planos cruzados por nube, con profundidad real (las tapa el monte)
-    // pero sin escribirla, mezcladas de lejos a cerca
-    GraphicsPipelineDesc volClouds = clouds;
-    volClouds.vertex = volCloudVs;
-    volClouds.fragment = volCloudFs;
-    m_volCloudPipe = createGraphicsPipeline(m_device, volClouds, m_pipelineCache);
-
     GraphicsPipelineDesc water = sky;
     water.vertex = waterVs;
     water.fragment = waterFs;
-    water.blend = BlendMode::Alpha;
+    water.blend = BlendMode::Premultiplied;  // el agua ya trae el fondo dentro (copia de la escena); el alfa solo funde bordes
     water.depthWrite = true;
     m_waterPipe = createGraphicsPipeline(m_device, water, m_pipelineCache);
+    {   // estelas, coronas y gotas sobre el agua: sprites que suman
+        VkShaderModule fv = sh("water_fx.vert.spv"), ff = sh("water_fx.frag.spv");
+        GraphicsPipelineDesc fx = water;
+        fx.vertex = fv;
+        fx.fragment = ff;
+        fx.depthWrite = false;
+        m_waterFxPipe = createGraphicsPipeline(m_device, fx, m_pipelineCache);
+        for (auto x : {fv, ff}) vkDestroyShaderModule(m_device.handle(), x, nullptr);
+    }
 
     for (auto s : {terrainVs, terrainFs, terrainShadowVs, meshVs, meshFs, meshShadowVs, meshShadowFs, fullVs, skyFs, waterVs, waterFs,
-                   cloudVs, cloudFs, volCloudVs, volCloudFs})
+                   cloudVs, cloudFs})
         vkDestroyShaderModule(m_device.handle(), s, nullptr);
 }
 
@@ -642,7 +740,7 @@ void Renderer::logShaderStats() {
 
 void Renderer::destroyPipelines() {
     for (VkPipeline p : {m_terrainPipe, m_terrainEmulPipe, m_terrainWire, m_terrainShadow, m_meshPipe, m_meshEmulPipe, m_meshShadow,
-                         m_skyPipe, m_cloudPipe, m_volCloudPipe, m_waterPipe, m_meshEdgePipe, m_meshEmulEdgePipe, m_terrainSolidPipe,
+                         m_skyPipe, m_cloudPipe, m_waterPipe, m_waterFxPipe, m_meshEdgePipe, m_meshEmulEdgePipe, m_terrainSolidPipe,
                          m_terrainEmulSolidPipe, m_meshSolidPipe, m_meshEmulSolidPipe, m_terrainFarPipe, m_terrainEmulFarPipe})
         if (p) vkDestroyPipeline(m_device.handle(), p, nullptr);
 }
@@ -710,6 +808,35 @@ void Renderer::drawCapsule(const dvec3& a, const dvec3& b, float radius, const v
 }
 
 // ---------------------------------------------------------------------------
+// Agua que se refleja este fotograma: la masa de agua mas cercana por debajo de la camara (lago, agua de un
+// paraje) y, si no hay ninguna cerca, el mar. Solo hay un plano: el agua a otro nivel usa el cielo.
+static constexpr float kReflectZoom = 0.8f;  // ICO_REFLECT_ZOOM en shaders/water.slang
+void Renderer::chooseReflectionPlane(const dvec3& cam) {
+    m_reflOn = false;
+    if (!m_settings->water || !m_settings->waterReflections || m_settings->lighting == LightingMode::Graphic) return;
+    const vec2 c(float(cam.x), float(cam.z));
+    const float camY = float(cam.y);
+    float best = 1e30f;
+    auto consider = [&](float level, const vec2& mn, const vec2& mx, float reach) {
+        if (level > camY - 0.2f) return;  // por debajo del agua no hay reflejo que ver
+        const float d = glm::length(glm::clamp(c, mn, mx) - c) + (camY - level) * 0.25f;
+        if (d < reach && d < best) {
+            best = d;
+            m_reflPlane = level;
+            m_reflOn = true;
+        }
+    };
+    // el agua que el jugador tiene al lado manda: es la que se mira de cerca
+    if (const vec4* ws = static_cast<const vec4*>(m_waterData); ws && ws[0].w > 0.5f && ws[3].y > -999.0f) {
+        const vec2 wc(ws[3].z, ws[3].w);
+        consider(ws[3].y, wc, wc, 40.0f);
+        if (m_reflOn) return;
+    }
+    for (const WaterBody& w : m_extraWaters) consider(w.level, w.min, w.max, 350.0f);
+    for (const LakeInfo& l : m_lakes) consider(l.level, l.min, l.max, 600.0f);
+    if (!m_reflOn) consider(m_terrain.generator().params().seaLevel, c, c, 1500.0f);
+}
+
 void Renderer::updateFrameData(FrameData& f, const Camera& camIn, const SkyState& sky, float time, FrameUniforms& u, u32& viewCount,
                                std::vector<Frustum>& frusta, std::vector<u32>& drawCounts) {
     const RenderSettings& s = *m_settings;
@@ -779,6 +906,18 @@ void Renderer::updateFrameData(FrameData& f, const Camera& camIn, const SkyState
         }
     }
     viewCount = u32(frusta.size());
+    // reflejo del agua: la escena reflejada en el plano y = h. En coordenadas relativas a la camara
+    // y' = 2 (h - camY) - y; la matriz va delante de viewProj (la luz y la niebla siguen con la camara real)
+    chooseReflectionPlane(cam.position);
+    mat4 reflVp(1.0f);
+    if (m_reflOn) {
+        mat4 m(1.0f);
+        m[1][1] = -1.0f;
+        m[3][1] = 2.0f * float(double(m_reflPlane) - cam.position.y);
+        // ICO dibuja el reflejo con mas campo de vision (204 de 255): los desvios del oleaje no se salen de la imagen
+        reflVp = glm::scale(mat4(1.0f), vec3(kReflectZoom, kReflectZoom, 1.0f)) * vp * m;
+        frusta.push_back(Frustum::fromMatrix(reflVp, true));  // vista viewCount: nodos del terreno del reflejo
+    }
     u.cascadeSplits = vec4(splits[0], splits[1], splits[2], splits[3]);
     u.cameraWorld = vec4(vec3(cam.position), time);
     u.sunDir = vec4(sky.sunDir, 1.0f);
@@ -839,7 +978,7 @@ void Renderer::updateFrameData(FrameData& f, const Camera& camIn, const SkyState
             return glm::pow(glm::max(glm::mix(vec3(l), c, kSkySaturation), vec3(0.0f)), vec3(2.2f));
         };
         u.skyTop = vec4(lin(ps.top), 0.0f);
-        u.skyMid = vec4(lin(ps.mid), float(int(m_settings->post.tonemapper)));
+        u.skyMid = vec4(lin(ps.mid), 0.0f);
         u.skyHorizon = vec4(lin(ps.horizon), sky.exposure * std::exp2(m_settings->post.exposureBias));
         u.skyBand = vec4(lin(ps.band), s.clouds ? 1.0f : 0.0f);
         u.cloudLit = vec4(lin(ps.cloudLit), 0.0f);
@@ -886,7 +1025,23 @@ void Renderer::updateFrameData(FrameData& f, const Camera& camIn, const SkyState
         }
         u.lightInfo = vec4(float(count), m_night, m_terrainFarDist, 0.0f);
     }
+    u.waterDeep = vec4(sky.water.deep, 0.0f);
+    u.waterTint = vec4(sky.water.tint, 0.0f);
+    u.waterReflect = vec4(sky.water.reflection, 0.0f);
+    u.reflectInfo = vec4(0.0f, m_reflPlane, m_reflOn ? 1.0f : 0.0f, 0.0f);
+    if (m_waterData) {
+        std::memcpy(f.water.mapped, m_waterData, sizeof(vec4) * WaterSim::kGpuVec4);
+        vmaFlushAllocation(m_device.allocator(), f.water.allocation, 0, VK_WHOLE_SIZE);
+    }
     std::memcpy(f.ubo.mapped, &u, sizeof(u));
+    if (m_reflOn) {
+        FrameUniforms r = u;
+        r.viewProj = reflVp;
+        r.invViewProj = glm::inverse(reflVp);
+        r.reflectInfo = vec4(1.0f, m_reflPlane, 0.0f, 0.0f);
+        std::memcpy(f.reflUbo.mapped, &r, sizeof(r));
+        vmaFlushAllocation(m_device.allocator(), f.reflUbo.allocation, 0, VK_WHOLE_SIZE);
+    }
 
     // --- Nodos de terreno (relativos a la camara) + culling multinucleo: un trabajo por vista
     const auto& nodes = m_terrain.selected();
@@ -899,10 +1054,10 @@ void Renderer::updateFrameData(FrameData& f, const Camera& camIn, const SkyState
         gpuNodes[i * 2 + 0] = vec4(vec3(nd.origin - cam.position), spacing);
         gpuNodes[i * 2 + 1] = vec4(spacing * 3.0f + 2.0f, float(nd.lod), nd.fade, nd.fadeDir);
     }
-    drawCounts.assign(viewCount, 0);
+    drawCounts.assign(frusta.size(), 0);
     auto* cmds = static_cast<VkDrawIndexedIndirectCommand*>(f.indirect.mapped);
     const dvec3 camPos = cam.position;
-    JobSystem::get().parallelFor(viewCount, 1, [&](u32 begin, u32 end) {
+    JobSystem::get().parallelFor(u32(frusta.size()), 1, [&](u32 begin, u32 end) {
         for (u32 v = begin; v < end; ++v) {
             VkDrawIndexedIndirectCommand* out = cmds + size_t(v) * maxNodes;
             u32 count = 0;
@@ -1013,21 +1168,6 @@ void Renderer::updateFrameData(FrameData& f, const Camera& camIn, const SkyState
             }
         }
     });
-    {   // nubes "volumetricas": la simulacion corre en CPU; cada nube, una instancia tras las mallas
-        const float dt = m_volPrevTime < 0.0f ? 0.0f : std::max(0.0f, time - m_volPrevTime);
-        m_volPrevTime = time;
-        const TerrainGenerator& gen = m_terrain.generator();
-        m_volClouds.update(cam.position, cam.forward(), dt, s.volClouds, [&gen](double x, double z) { return gen.height(x, z); });
-        const auto& puffs = m_volClouds.visible();
-        m_volCloudCount = std::min<u32>(u32(puffs.size()), kVolCloudMax);
-        for (u32 i = 0; i < m_volCloudCount; ++i) {
-            const VolumetricClouds::Puff& p = puffs[i];
-            mat4 m(0.0f);
-            m[0] = vec4(p.size, 0.0f);
-            m[3] = vec4(p.rel, 1.0f);
-            inst[m_maxInstances + i] = {m, vec4(0.0f, 0.0f, 0.0f, p.alpha), vec4(p.seed, 0.0f, 0.0f, 0.0f)};
-        }
-    }
     vmaFlushAllocation(m_device.allocator(), f.instances.allocation, 0, VK_WHOLE_SIZE);
     m_stats.instances = cursor;
 }
@@ -1055,7 +1195,7 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
     m_cpuAccum[1] += cpuLap();
     VK_CHECK(vkResetFences(m_device.handle(), 1, &f.fence));
     // perfil de GPU: lee las marcas del fotograma que uso este FrameData (ya terminado)
-    static const char* kMarkNames[kGpuMarks] = {"inicio", "sombras", "solidos", "terreno", "follaje", "cielo", "agua", "bordes", "post", ""};
+    static const char* kMarkNames[kGpuMarks] = {"inicio", "sombras", "reflejo", "solidos", "terreno", "follaje", "cielo", "agua", "bordes", "nubes", "post"};
     if (m_gpuProf && f.timestampCount > 1) {
         u64 ts[kGpuMarks] = {};
         if (vkGetQueryPoolResults(m_device.handle(), f.timestamps, 0, f.timestampCount, sizeof(ts), ts, sizeof(u64), VK_QUERY_RESULT_64_BIT) ==
@@ -1211,6 +1351,51 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
     }
 
     stamp();  // sombras
+    // --- Reflejo del agua: la escena reflejada en el plano del agua (sin el agua), a menos resolucion.
+    // El viewport va SIN invertir: la imagen sale boca abajo y el giro de los triangulos que invierte el
+    // espejo vuelve a ser el de siempre (mismos pipelines con su cull). El agua la lee con v = 1 - v.
+    if (m_reflOn && m_reflFb) {
+        VkClearValue clears[2]{};
+        clears[0].color = {{0, 0, 0, 1}};
+        clears[1].depthStencil = {0.0f, 0};
+        VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        rb.renderPass = m_scenePass;
+        rb.framebuffer = m_reflFb;
+        rb.renderArea = {{0, 0}, {m_reflW, m_reflH}};
+        rb.clearValueCount = 2;
+        rb.pClearValues = clears;
+        vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+        VkViewport vp{0, 0, float(m_reflW), float(m_reflH), 0, 1};
+        VkRect2D sc{{0, 0}, {m_reflW, m_reflH}};
+        vkCmdSetViewport(cmd, 0, 1, &vp);
+        vkCmdSetScissor(cmd, 0, 1, &sc);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_sceneLayout, 0, 1, &f.reflSet, 0, nullptr);
+        const bool emulR = m_settings->lighting == LightingMode::VertexEmulated;
+        if (!m_batches.empty()) {
+            const VkPipeline ms = emulR ? m_meshEmulSolidPipe : m_meshSolidPipe;
+            bindMeshes(ms ? ms : (emulR ? m_meshEmulPipe : m_meshPipe));
+            drawMeshes(false, 1);
+        }
+        if (drawCounts.size() > viewCount) {
+            bindTerrain(emulR ? m_terrainEmulPipe : m_terrainPipe);
+            drawTerrainView(viewCount);
+        }
+        if (!m_batches.empty()) {
+            bindMeshes(emulR ? m_meshEmulPipe : m_meshPipe);
+            drawMeshes(false, 2);
+        }
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_skyPipe);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        drawCalls++;
+        if (m_settings->clouds) {  // nubes pintadas: las volumetricas son un efecto de pantalla y no se reflejan
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_cloudPipe);
+            vkCmdDraw(cmd, 6, kCloudCount, 0, 0);
+            drawCalls++;
+        }
+        vkCmdEndRenderPass(cmd);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_sceneLayout, 0, 1, &f.set, 0, nullptr);
+    }
+    stamp();  // reflejo
     // --- Escena principal (HDR)
     {
         VkClearValue clears[2]{};
@@ -1280,12 +1465,49 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
         }
         stamp();  // cielo
         if (m_settings->water) {
+            // copia de la escena sin agua (media resolucion): el fondo que el agua mueve con su oleaje
+            vkCmdEndRenderPass(cmd);
+            imageBarrier(cmd, m_hdr.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT);
+            imageBarrier(cmd, m_refrColor.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkImageBlit blit{};
+            blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            blit.srcOffsets[1] = {i32(m_internalW), i32(m_internalH), 1};
+            blit.dstOffsets[1] = {i32(m_refrW), i32(m_refrH), 1};
+            vkCmdBlitImage(cmd, m_hdr.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, m_refrColor.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+                           VK_FILTER_LINEAR);
+            // y su profundidad: a que hondura esta lo que se ve bajo el agua
+            const VkPipelineStageFlags zs = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+            imageBarrier(cmd, m_depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, zs, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            imageBarrier(cmd, m_refrDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                         VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkImageCopy zc{};
+            zc.srcSubresource = zc.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+            zc.extent = {m_internalW, m_internalH, 1};
+            vkCmdCopyImage(cmd, m_depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, m_refrDepth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &zc);
+            imageBarrier(cmd, m_refrDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            imageBarrier(cmd, m_depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                         VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, zs);
+            imageBarrier(cmd, m_refrColor.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            imageBarrier(cmd, m_hdr.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+            rb.renderPass = m_sceneLoadPass;
+            rb.clearValueCount = 0;
+            rb.pClearValues = nullptr;
+            vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_waterPipe);
             // mar: malla polar (anillos x segmentos) centrada en la camara
             const u32 rings = 128, segs = 160;
             mat4 pushData(0.0f);
             pushData[0] = vec4(m_settings->viewDistance, 0.0f, m_terrain.generator().params().seaLevel, float(rings));
-            pushData[2] = vec4(float(segs), 0.55f, 0.0f, 0.0f);
+            pushData[2] = vec4(float(segs), 0.0f, 0.0f, 0.0f);
             vkCmdPushConstants(cmd, m_sceneLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(mat4), &pushData);
             vkCmdDraw(cmd, rings * segs * 6, 1, 0, 0);
             drawCalls++;
@@ -1297,7 +1519,7 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
                     const u32 cells = 128;
                     pushData[0] = vec4(float(cells), 3.0f, 0.0f, 0.0f);
                     pushData[1] = vec4(25.0f, 0.0f, 0.0f, 0.0f);
-                    pushData[2] = vec4(0.0f);  // sin oleaje
+                    pushData[2] = vec4(0.0f);
                     vkCmdPushConstants(cmd, m_sceneLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(mat4), &pushData);
                     vkCmdDraw(cmd, cells * cells * 6, 1, 0, 0);
                     drawCalls++;
@@ -1312,7 +1534,7 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
                 const u32 cells = d < 600.0f ? 48 : d < 2000.0f ? 24 : 8;  // LOD del lago
                 pushData[0] = vec4(float(cells), 1.0f, l.level, 0.0f);
                 pushData[1] = vec4(l.min.x, l.min.y, l.max.x, l.max.y);
-                pushData[2] = vec4(0.0f, 0.07f, 0.0f, 0.0f);
+                pushData[2] = vec4(0.0f);
                 vkCmdPushConstants(cmd, m_sceneLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(mat4), &pushData);
                 vkCmdDraw(cmd, cells * cells * 6, 1, 0, 0);
                 drawCalls++;
@@ -1325,18 +1547,27 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
                 const u32 cells = d < 400.0f ? 40 : 12;
                 pushData[0] = vec4(float(cells), 2.0f, w.level, 0.0f);
                 pushData[1] = vec4(w.min.x, w.min.y, w.max.x, w.max.y);
-                pushData[2] = vec4(0.0f, 0.03f, w.depth, 0.0f);
+                pushData[2] = vec4(0.0f, 0.0f, w.depth, 0.0f);
                 pushData[3] = vec4(w.tint, 0.0f);
                 vkCmdPushConstants(cmd, m_sceneLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(mat4), &pushData);
                 vkCmdDraw(cmd, cells * cells * 6, 1, 0, 0);
                 drawCalls++;
             }
             pushData[3] = vec4(0.0f);
-        }
-        if (m_volCloudCount > 0 && m_settings->clouds) {  // nubes "volumetricas" (al volar alto)
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_volCloudPipe);
-            vkCmdDraw(cmd, 18, m_volCloudCount, 0, m_maxInstances);
-            drawCalls++;
+            const vec4* ws = static_cast<const vec4*>(m_waterData);
+            if (ws && ws[0].w > 0.5f && m_settings->lighting != LightingMode::Graphic) {  // columnas de agua de Box3D alrededor del jugador
+                const u32 cells = u32(WaterSim::kN - 1);
+                pushData[0] = vec4(float(cells), 4.0f, 0.0f, 0.0f);
+                pushData[1] = pushData[2] = vec4(0.0f);
+                vkCmdPushConstants(cmd, m_sceneLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(mat4), &pushData);
+                vkCmdDraw(cmd, cells * cells * 6, 1, 0, 0);
+                drawCalls++;
+            }
+            if (ws && ws[1].w > 0.5f && m_settings->lighting != LightingMode::Graphic) {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_waterFxPipe);
+                vkCmdDraw(cmd, 6, u32(ws[1].w), 0, 0);
+                drawCalls++;
+            }
         }
         stamp();  // agua
         // bordes suaves del follaje: al final, para que se mezclen tambien sobre el cielo y el agua
@@ -1355,6 +1586,22 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
         stamp();  // bordes
         vkCmdEndRenderPass(cmd);
     }
+
+    // --- Nubes volumetricas: raymarching a baja resolucion con la profundidad de la escena, fundidas
+    // sobre la imagen HDR antes del post (el bloom y la gradacion tambien les llegan)
+    {
+        const int div = m_settings->volClouds.halfResolution ? 2 : 4;
+        if (div != m_volClouds.divisor()) {
+            vkDeviceWaitIdle(m_device.handle());
+            m_volClouds.resize(m_internalW, m_internalH, div, m_volHdrView, m_volDepthView);
+        }
+        VolumetricCloudSettings vs = m_settings->volClouds;
+        vs.enabled = vs.enabled && m_settings->clouds;
+        const vec3 cloudLight = sky.sunDir.y > -0.05f ? sky.sunDir : sky.moonDir;  // como lightDirection() del shader
+        m_volClouds.record(cmd, f.set, vs, time, camera.position, glm::normalize(cloudLight));
+        if (vs.enabled) drawCalls += vs.vertexLight ? 3 : 2;
+    }
+    stamp();  // nubes
 
     // --- Post-procesado y salida a la swapchain
     VkExtent2D outExt = m_swapchain.extent();
@@ -1384,7 +1631,25 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
     {
         static const char* shotPath = std::getenv("HZ_SCREENSHOT");
         static const u64 shotFrame = std::getenv("HZ_SCREENSHOT_FRAME") ? u64(std::atoll(std::getenv("HZ_SCREENSHOT_FRAME"))) : 300;
-        if (shotPath && *shotPath && !m_screenshotDone && m_frameNumber >= shotFrame) {
+        // HZ_SCREENSHOT_TIMES="t1,t2,...": rafaga en esos segundos de juego (<ruta>.0.ppm, <ruta>.1.ppm...)
+        static std::vector<float> shotTimes = [] {
+            std::vector<float> v;
+            for (const char* p = std::getenv("HZ_SCREENSHOT_TIMES"); p && *p;) {
+                char* end = nullptr;
+                v.push_back(std::strtof(p, &end));
+                if (end == p) break;
+                p = *end == ',' ? end + 1 : end;
+            }
+            return v;
+        }();
+        static size_t shotIndex = 0;
+        if (shotPath && *shotPath && !shotTimes.empty()) {
+            if (shotIndex < shotTimes.size() && time >= shotTimes[shotIndex]) {
+                VK_CHECK(vkWaitForFences(m_device.handle(), 1, &f.fence, VK_TRUE, UINT64_MAX));
+                captureSwapchain(imageIndex, (std::string(shotPath) + "." + std::to_string(shotIndex) + ".ppm").c_str());
+                m_screenshotDone = ++shotIndex >= shotTimes.size();
+            }
+        } else if (shotPath && *shotPath && !m_screenshotDone && m_frameNumber >= shotFrame) {
             VK_CHECK(vkWaitForFences(m_device.handle(), 1, &f.fence, VK_TRUE, UINT64_MAX));
             captureSwapchain(imageIndex, shotPath);
         }
@@ -1422,6 +1687,7 @@ void Renderer::shutdown() {
     m_meshes.shutdown();
     m_ui.shutdown();
     m_post.shutdown();
+    m_volClouds.shutdown();
     destroyPipelines();
     destroySwapchainFramebuffers();
     destroySceneTargets();
@@ -1432,6 +1698,8 @@ void Renderer::shutdown() {
         vkDestroySemaphore(m_device.handle(), f.imageAvailable, nullptr);
         if (f.timestamps) vkDestroyQueryPool(m_device.handle(), f.timestamps, nullptr);
         destroyBuffer(m_device, f.ubo);
+        destroyBuffer(m_device, f.reflUbo);
+        destroyBuffer(m_device, f.water);
         destroyBuffer(m_device, f.nodes);
         destroyBuffer(m_device, f.indirect);
         destroyBuffer(m_device, f.instances);
@@ -1448,6 +1716,7 @@ void Renderer::shutdown() {
     destroyImage(m_device, m_groundMask);
     destroyImage(m_device, m_noiseTex);
     vkDestroySampler(m_device.handle(), m_noiseSampler, nullptr);
+    if (m_reflSampler) vkDestroySampler(m_device.handle(), m_reflSampler, nullptr);
     vkDestroySampler(m_device.handle(), m_skySampler, nullptr);
     destroyImage(m_device, m_skyTex);
     m_matfx.shutdown();

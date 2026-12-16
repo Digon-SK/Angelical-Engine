@@ -25,6 +25,7 @@ struct Image {
     VmaAllocation allocation = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkExtent2D extent{};
+    u32 depth = 1;  // > 1 = imagen 3D
     u32 layers = 1;
     u32 mips = 1;
     explicit operator bool() const { return image != VK_NULL_HANDLE; }
@@ -37,6 +38,7 @@ struct ImageDesc {
     u32 mips = 1;
     VkImageUsageFlags usage;
     bool arrayView = false;  // fuerza VK_IMAGE_VIEW_TYPE_2D_ARRAY
+    u32 depth = 1;           // > 1: imagen 3D (una capa, sin array)
 };
 
 Buffer createBuffer(Device& device, VkDeviceSize size, VkBufferUsageFlags usage, MemoryUsage memory, const char* name = nullptr);

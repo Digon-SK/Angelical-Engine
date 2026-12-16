@@ -47,6 +47,8 @@ void forEachValue(TimeCycleKey& k, F&& f) {
     for (int c = 0; c < 3; ++c) f(k.filterTint[c]);
     f(k.filterAmount);
     f(k.trails);
+    for (vec3* v : {&k.water.deep, &k.water.tint, &k.water.reflection})
+        for (int c = 0; c < 3; ++c) f((*v)[c]);
 }
 } // namespace
 
@@ -71,10 +73,13 @@ bool TimeCycle::load(const std::string& path) {
         std::vector<float> v;
         float x;
         while (ss >> x) v.push_back(x);
-        if (int(v.size()) != kFloatsPerKey) continue;
+        if (int(v.size()) != kFloatsPerKey && int(v.size()) != kFloatsWithoutWater) continue;
         TimeCycleKey k;
         size_t i = 0;
-        forEachValue(k, [&](float& dst) { dst = v[i++]; });
+        forEachValue(k, [&](float& dst) {
+            if (i < v.size()) dst = v[i];
+            ++i;
+        });
         k.hour = std::fmod(std::fmod(k.hour, 24.0f) + 24.0f, 24.0f);
         loaded.push_back(k);
     }
@@ -94,7 +99,8 @@ bool TimeCycle::save(const std::string& path) const {
          "#  hora | sol (luz directa, lineal HDR) r g b | ambiente cielo r g b | ambiente suelo r g b |\n"
          "#  niebla r g b | exposicion | densidad de niebla (x) |\n"
          "#  cielo arriba r g b | cielo medio | horizonte | banda | nube con luz | nube en sombra (sRGB 0-1) |\n"
-         "#  filtro de color r g b | cantidad de filtro (x post.vc_glow) | trails (x post.trail_persistence)\n";
+         "#  filtro de color r g b | cantidad de filtro (x post.vc_glow) | trails (x post.trail_persistence) |\n"
+         "#  agua honda r g b | tinte de lo sumergido r g b | tinte del reflejo r g b (sRGB; en blanco = los de ICO)\n";
     f << "enabled = " << (enabled ? 1 : 0) << "\n";
     for (TimeCycleKey k : keys) {
         bool first = true;
@@ -105,7 +111,7 @@ bool TimeCycle::save(const std::string& path) const {
             f << buf;
             // separadores visuales entre grupos
             ++col;
-            if (col == 1 || col == 13 || col == 15 || col == 33) f << " ";
+            if (col == 1 || col == 13 || col == 15 || col == 33 || col == 38) f << " ";
             first = false;
         });
         f << "\n";

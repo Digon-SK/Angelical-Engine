@@ -38,7 +38,7 @@ struct FrameUBO {
     float4 worldMap2;       // x rango de altura, y = 1 si hay mapa
     float4 calmWater;       // puerto en calma: xz minimos, xz maximos
     float4 skyTop;          // cielo pintado (pantalla, lineal): rgb cenit
-    float4 skyMid;          // rgb, w = tonemapper del post
+    float4 skyMid;          // rgb, w = -
     float4 skyHorizon;      // rgb, w = exposicion total
     float4 skyBand;         // rgb franja del horizonte (= niebla), w = opacidad de las nubes
     float4 cloudLit;        // rgb nube al sol
@@ -50,6 +50,10 @@ struct FrameUBO {
     float4 groundMask;      // mascara de suelo (Edo): xz minimos, 1/ancho, 1/alto; z = 0: sin mascara
     float4 lightInfo;       // x = luces puntuales, y = noche, z = texeles por pixel donde el suelo empieza a usar sus medias (0 = nunca)
     float4 lights[32];      // por luz: xyz relativa a la camara + radio, rgb color (16 luces)
+    float4 waterDeep;       // color del agua (timecyc, pantalla): rgb agua honda
+    float4 waterTint;       //   rgb multiplica lo que se ve a traves
+    float4 waterReflect;    //   rgb multiplica el reflejo
+    float4 reflectInfo;     // reflejo plano del agua: x = 1 en la pasada del reflejo (recorta lo de debajo), y = nivel del plano, z = 1 si hay imagen de reflejo
 };
 [[vk::binding(0, 0)]] ConstantBuffer<FrameUBO> frame;
 
@@ -701,21 +705,10 @@ float3 applyGraphicFog(float3 color, float3 relPos) {
 
 // --- Cielo pintado ----------------------------------------------------------
 // Los colores del cielo se eligen en pantalla (como un fondo pintado) y se pasan a escena
-// invirtiendo la exposicion y el tonemapper del post: el cielo se ve con el tono exacto de la paleta.
+// deshaciendo la exposicion: el cielo se ve con el tono exacto de la paleta.
 float3 displayToScene(float3 y) {
     y = clamp(y, float3(0.0), float3(0.94));  // tope: el resplandor no debe lavar el azul
-    int tm = int(frame.skyMid.w + 0.5);
-    float3 x;
-    if (tm == 1) {  // Reinhard del composite: y = x / (1 + l) * (1 + l / 16), l = luminancia de x
-        float yl = max(dot(y, float3(0.2126, 0.7152, 0.0722)), 1e-4);
-        float l = 8.0 * ((yl - 1.0) + sqrt((1.0 - yl) * (1.0 - yl) + yl * 0.25));
-        x = y * (1.0 + l) / (1.0 + l / 16.0);
-    } else if (tm == 0) {
-        x = y;
-    } else {
-        x = y / (1.0 - y);
-    }
-    return x / max(frame.skyHorizon.w, 1e-4);
+    return y / max(frame.skyHorizon.w, 1e-4);  // (sin tonemapper: solo se deshace la exposicion)
 }
 
 // degradado de 4 tonos: franja blanquecina -> horizonte -> azul vivo -> azul real del cenit
@@ -742,6 +735,19 @@ float3 skyGlow(float3 dir) {
 float3 skyHorizonScene(float3 dir) {
     return displayToScene(skyGradient(clamp(dir.y, 0.0, 0.05)) + skyGlow(normalize(float3(dir.x, max(dir.y, 0.02), dir.z))));
 }
+
+// --- Escena sin HDR ---------------------------------------------------------------------------------
+// La imagen de la escena es de 8 bits por canal (RGBA8 sRGB), como el framebuffer de PS2: lo que pase
+// de blanco se recorta al escribir. Los shaders calculan en unidades de escena (luces del timecyc) y
+// al escribir aplican la exposicion de la hora (skyHorizon.w = exposicion x 2^ajuste). El post ya no
+// expone ni tiene tonemapper.
+// Reflejo plano del agua (Renderer: pasada del reflejo): en esa pasada se recorta todo lo que queda bajo el
+// plano del agua con SV_ClipDistance (sin discard: no se pierde la prueba temprana de profundidad)
+float reflectClip(float3 rel) {
+    return frame.reflectInfo.x > 0.5 ? rel.y + frame.cameraWorld.y - (frame.reflectInfo.y - 0.05) : 1.0;
+}
+float sceneExposure() { return frame.skyHorizon.w; }
+float4 toSceneTarget(float4 c) { return float4(c.rgb * sceneExposure(), c.a); }
 
 // --- Niebla atmosferica con altura ------------------------------------------
 float3 applyFog(float3 color, float3 relPos) {

@@ -38,7 +38,7 @@ struct FrameUniforms {
     vec4 calmWater;   // puerto en calma: x,z minimos, x,z maximos (el mar no hace espuma de orilla dentro)
     // Cielo pintado (colores de pantalla, lineales): degradado de 4 tonos + capa de nubes que gira
     vec4 skyTop;      // rgb cenit
-    vec4 skyMid;      // rgb, w = tonemapper del post (para invertirlo)
+    vec4 skyMid;      // rgb, w = -
     vec4 skyHorizon;  // rgb, w = exposicion total (automatica x sesgo)
     vec4 skyBand;     // rgb franja blanquecina del horizonte (= color de la niebla), w = nubes encendidas
     vec4 cloudLit;    // rgb nube al sol
@@ -51,6 +51,10 @@ struct FrameUniforms {
     vec4 groundMask;   // mascara de suelo de un paraje: xz minimos, 1/ancho, 1/alto (0 = sin mascara)
     vec4 lightInfo;    // luces puntuales: x = cuantas, y = noche (0..1); z = distancia del detalle lejano del suelo
     vec4 lights[2 * 16];  // por luz: xyz relativa a la camara + radio, rgb color * intensidad
+    vec4 waterDeep;       // color del agua (timecyc, pantalla): honda
+    vec4 waterTint;       //   multiplica lo que se ve a traves
+    vec4 waterReflect;    //   multiplica el reflejo
+    vec4 reflectInfo;     // reflejo plano del agua: x = pasada del reflejo, y = nivel del plano, z = hay imagen de reflejo
 };
 constexpr u32 kMaxPointLights = 16;
 
@@ -136,6 +140,8 @@ public:
     const MeshLibrary& meshes() const { return m_meshes; }
     // Agua de los parajes (estanques, rios de gargantas): se dibuja como los lagos
     void setExtraWaters(const std::vector<WaterBody>& w) { m_extraWaters = w; }
+    // Superficie del agua de este fotograma (WaterSim::gpuData, kGpuVec4 vec4). Debe seguir viva hasta render()
+    void setWaterData(const void* data) { m_waterData = data; }
     UiRenderer& ui() { return m_ui; }
     float aspect() const { return m_internalH ? float(m_internalW) / float(m_internalH) : 1.0f; }
 
@@ -160,19 +166,22 @@ private:
         VkFence fence = VK_NULL_HANDLE;
         VkSemaphore imageAvailable = VK_NULL_HANDLE;
         Buffer ubo, nodes, indirect, instances;
+        Buffer water;  // columnas de agua y efectos (WaterSim)
         VkDescriptorSet set = VK_NULL_HANDLE;
+        Buffer reflUbo;                              // FrameUBO de la pasada del reflejo del agua
+        VkDescriptorSet reflSet = VK_NULL_HANDLE;    // igual que 'set' con reflUbo (y sin la imagen del reflejo)
         VkQueryPool timestamps = VK_NULL_HANDLE;  // perfil de GPU por pasada (HZ_GPU_PROF=1)
         u32 timestampCount = 0;
     };
     // Perfil de GPU: marcas de tiempo por pasada, medias al log cada 2 s
-    static constexpr u32 kGpuMarks = 10;
+    static constexpr u32 kGpuMarks = 11;
     bool m_gpuProf = false;
     bool m_screenshotDone = false;
     void captureSwapchain(u32 imageIndex, const char* path);
     float m_timestampPeriod = 1.0f;
     double m_gpuAccum[kGpuMarks] = {};
     double m_cpuAccum[8] = {};
-    double m_gpuMin[kGpuMarks] = {1e9, 1e9, 1e9, 1e9, 1e9, 1e9, 1e9, 1e9, 1e9, 1e9};
+    double m_gpuMin[kGpuMarks] = {1e9, 1e9, 1e9, 1e9, 1e9, 1e9, 1e9, 1e9, 1e9, 1e9, 1e9};
     u32 m_gpuFrames = 0;
     double m_gpuLastLog = 0.0;
     struct GpuInstance {
@@ -245,7 +254,20 @@ private:
     // Escena
     Image m_hdr, m_depth;
     VkFramebuffer m_sceneFb = VK_NULL_HANDLE;
-    VkRenderPass m_scenePass = VK_NULL_HANDLE;
+    // Reflejo plano del agua: la escena reflejada en el plano del agua mas cercana (binding 14)
+    Image m_reflColor, m_reflDepth;
+    Image m_refrColor;  // escena sin agua a media resolucion (binding 16)
+    Image m_refrDepth;  // y su profundidad (binding 17)
+    u32 m_refrW = 1, m_refrH = 1;
+    const void* m_waterData = nullptr;
+    VkFramebuffer m_reflFb = VK_NULL_HANDLE;
+    VkSampler m_reflSampler = VK_NULL_HANDLE;
+    u32 m_reflW = 1, m_reflH = 1;
+    bool m_reflOn = false;     // este fotograma hay pasada de reflejo
+    float m_reflPlane = 0.0f;  // nivel del agua reflejada
+    void chooseReflectionPlane(const dvec3& cam);
+    void writeReflectionDescriptors();
+    VkRenderPass m_scenePass = VK_NULL_HANDLE, m_sceneLoadPass = VK_NULL_HANDLE;
     std::vector<VkFramebuffer> m_swapchainFbs;
     u32 m_internalW = 0, m_internalH = 0;
 
@@ -290,15 +312,12 @@ private:
                m_terrainShadow = VK_NULL_HANDLE;
     VkPipeline m_meshPipe = VK_NULL_HANDLE, m_meshEmulPipe = VK_NULL_HANDLE, m_meshShadow = VK_NULL_HANDLE;
     VkPipeline m_meshEdgePipe = VK_NULL_HANDLE, m_meshEmulEdgePipe = VK_NULL_HANDLE;  // bordes suaves del follaje
-    VkPipeline m_skyPipe = VK_NULL_HANDLE, m_waterPipe = VK_NULL_HANDLE;
+    VkPipeline m_skyPipe = VK_NULL_HANDLE, m_waterPipe = VK_NULL_HANDLE, m_waterFxPipe = VK_NULL_HANDLE;
     VkPipeline m_cloudPipe = VK_NULL_HANDLE;
     static constexpr u32 kCloudCount = 46;  // nubes en la capa que rodea a la camara (shaders/clouds.slang)
-    // nubes "volumetricas" (render/VolumetricClouds.h): van al final del bufer de instancias
-    static constexpr u32 kVolCloudMax = 720;
-    VkPipeline m_volCloudPipe = VK_NULL_HANDLE;
+    // nubes volumetricas (render/VolumetricClouds.h): pasada propia tras la escena opaca
     VolumetricClouds m_volClouds;
-    u32 m_volCloudCount = 0;
-    float m_volPrevTime = -1.0f;
+    VkImageView m_volHdrView = VK_NULL_HANDLE, m_volDepthView = VK_NULL_HANDLE;
 
     std::vector<QueuedMesh> m_queued;
     std::vector<GpuInstance> m_instanceScratch;
