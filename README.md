@@ -14,6 +14,10 @@ sin caminos alternativos, y escala hasta hardware actual a cientos de FPS. Repos
 - `CMakeLists.txt`: descarga las dependencias (Vulkan-Headers, volk, VMA, SDL3, glm, Box3D, meshoptimizer,
   libktx, enkiTS y glaze), usa el compilador de shaders del Vulkan SDK y crea `hz_engine` y `hz_shaders`.
 
+Las rutas `tools/`, `assets/` y `docs/` que aparecen en este documento (horneado de texturas y del
+mapa, `engine.ini`, `timecyc.json`, capturas) están en el repositorio del juego, no en este. El motor
+lee los assets con rutas relativas al ejecutable.
+
 ## Compilar
 Lo normal es compilarlo dentro del juego (`add_subdirectory(angelical)`). Solo, para comprobar que la
 biblioteca y los shaders compilan:
@@ -41,21 +45,23 @@ que dice qué le falta; si no queda ninguna, el motor no arranca.
 
 ```
 engine/
-  core/      Log, Config (.ini), Timer, JobSystem, MathUtil
-  platform/  Window (SDL3), Input (codigos hz::Key / hz::MouseButton, mismos valores que GLFW)
-  rhi/       Device, Swapchain, Resources (VMA), Pipeline (render passes, layouts, descriptores)
-  world/     Noise, TerrainGenerator, TerrainSystem (LOD), DayNightCycle
-  render/    Renderer, PostProcess, RenderSettings, Camera, MeshLibrary
-  physics/   PhysicsWorld (Box3D), ActiveRagdoll
   Engine.*   bucle principal, paso fijo de física, limitador de FPS
-  render/    + MeshBuilder (geometría low-poly procedural), UiRenderer (HUD con fuente 5x7 sin texturas)
-  world/     + FoliageSystem (vegetación en streaming por celdas, LOD, viento, colisión)
+  core/      Types, Log, Config (.ini), Timer, JobSystem (enkiTS), MathUtil
+  platform/  Window (SDL3), Input y KeyCodes (hz::Key / hz::MouseButton, mismos valores que GLFW)
+  rhi/       Device, Swapchain, Resources (VMA), Pipeline (render passes, layouts, descriptores)
+  render/    Renderer, PostProcess, RenderSettings, Camera,
+             MeshLibrary (mallas optimizadas con meshoptimizer), MeshBuilder (geometría low-poly
+             procedural), MatFX (efectos de material), PrelightShadows (sombras horneadas por hora),
+             VolumetricClouds, TextureFile (KTX2 con libktx), UiRenderer (HUD con fuente 5x7)
+  world/     Noise, TerrainGenerator, TerrainSystem (LOD), WorldMap (mapa horneado), Rivers,
+             Landmarks, FoliageSystem (vegetación en streaming por celdas, LOD, viento, colisión),
+             DayNightCycle, TimeCycle (timecyc en JSON con glaze)
   anim/      HumanSkeleton (esqueleto compartido animación/ragdoll, FK e inversa), Animator
              (clips por fotogramas clave, mezcla de locomoción, capas con máscara),
              CharacterController (controlador cinemático)
-game/          Proyecto Samurái: SamuraiGame (mundo, HUD), Samurai (combate), RoninAI,
-               ThirdPersonCamera (estilo SA), JapanAssets (mallas y vegetación del Japón feudal)
-shaders/       Slang → SPIR-V (slangc del Vulkan SDK) en tiempo de compilación
+  physics/   PhysicsWorld (Box3D), ActiveRagdoll, WaterSim (oleaje con columnas de Box3D)
+  tools/     DebugMenu (menú de depuración, Ctrl+M)
+shaders/     Slang → SPIR-V (slangc del Vulkan SDK) en tiempo de compilación
 ```
 
 ### Multinúcleo
@@ -333,20 +339,11 @@ principios de estilo, ningún personaje ni diseño concreto.
   - Troncos casi negros y curvos, con ramas finas que se enroscan en espiral fuera de la copa.
   - Hierba de briznas grandes y curvas, oscura en la base y clara en la punta. La recorren olas de
     ráfaga que la doblan y la aclaran.
-- **Personajes** (`CharacterModel`), modelados al modo de ICO:
-  - Una sola piel lisa y continua de pocos polígonos, con skinning en la GPU
-    (`Renderer::drawSkinned`). Los huesos de cada personaje van como instancias extra en el mismo
-    SSBO y el vértice lleva dos huesos y su peso en el campo `fx`.
-  - El detalle va pintado en un atlas de 256 px por UV (`bake_character.py`,
-    capa 66 del array): cara de tinta, mechones, pliegues, canto del panel cruzado, vetas de la
-    madera y la tira roja.
-  - El jugador sigue las ilustraciones: chico delgado con kimono negro hasta los tobillos, mangas
-    enormes de campana que cuelgan del hombro, cuello cruzado con la línea blanca del kimono
-    interior, geta con tira roja y pelo negro abundante en mechones gruesos.
-  - Las mangas y los faldones son huesos de tela: péndulos amortiguados que se quedan atrás al
-    correr y caen al levantar los brazos.
-  - Los ronin usan la misma malla teñida con sus colores, con waraji y coleta o sombrero.
-- **Luz de personaje al estilo de ICO** (`characterLight` en `shading.slang`, jugador y ronin): sol
+- **Personajes con skinning en la GPU** (`Renderer::drawSkinned`): una sola piel lisa y continua de
+  pocos polígonos, al modo de ICO. Los huesos de cada personaje van como instancias extra en el mismo
+  SSBO y el vértice lleva dos huesos y su peso en el campo `fx`. Los modelos y su atlas los aporta el
+  juego.
+- **Luz de personaje al estilo de ICO** (`characterLight` en `shading.slang`): sol
   envolvente sin terminador duro, sombras que no los apagan, relleno del cielo sin su tinte azul,
   halo de silueta más fuerte a contraluz y color algo lavado.
 - Contornos de tinta, grano de papel y FXAA. Los estilos PS2 siguen disponibles con F1.
@@ -427,12 +424,7 @@ principios de estilo, ningún personaje ni diseño concreto.
   - **Doble pasada**: segunda textura con su propia baldosa. Modos: modular ×2, mezclar, parches por
     ruido del mundo (musgo, polvo) o sumar.
   - **UV animada**: desplazamiento continuo y vaivén.
-  - En el juego (`registerGameMatFX`, `game/JapanAssets.cpp`):
-    - Tejas vidriadas: brillo frío y relieve. Namako: brillo y relieve.
-    - Piedra de muralla y ladrillo: relieve. Roca y caliza: relieve y parches de musgo.
-    - Madera y corteza: vetas en relieve.
-    - Katana: hoja de acero pulido. Habaki y kashira: brillo dorado. Saya: laca negra.
-    - Estandartes nobori: trama que ondula.
+  - Qué efecto lleva cada material lo decide el juego al registrar sus mallas y capas.
 - **Texturas sucias al estilo de ICO / Shadow of the Colossus**:
   - Al hornearlas (`weather` en `tools/bake_textures.py`): más contraste dentro de la textura,
     manchas irregulares a tres escalas, mugre en juntas y huecos, aristas gastadas más claras,
@@ -688,7 +680,7 @@ Box3D (`engine/physics/WaterSim`). Vale para toda el agua: mar, lagos, ríos, fo
 unidos a sus vecinas por fuerzas. Hay dos rejillas de 64 × 64, cada una en su propio mundo de Box3D, que
 siguen al jugador:
 - **Cercana** (0,5 m por columna, 32 m de lado): el temblor continuo de ICO y las ondas de lo que se mueve
-  en el agua. `push` la empuja con cada parte del cuerpo (`Samurai::stirWater`), `impact` es el golpe de una
+  en el agua. `push` la empuja con cada parte del cuerpo (el juego la llama desde `Samurai::stirWater`), `impact` es el golpe de una
   caída y `floatBox` hace flotar las cajas y las empuja de vuelta.
 - **Mar de fondo** (4 m por columna, 256 m de lado): tres trenes de olas (58, 34 y 23 m) que empuja el
   viento; en lo somero el fondo los apaga. Va a la mitad de pasos, interpolado.
@@ -700,8 +692,8 @@ siguen al jugador:
   1,1 ms en el mar; en la GPU, 0,2–0,5 ms el agua y 0,2–0,8 ms el reflejo. `HZ_GPU_PROF=1` lo escribe en el log
   ("CPU agua").
 
-- **Física** (`CharacterController::floatLevel`, `Samurai`), con los umbrales de ICO escalados de su
-  chico a 1,75 m:
+- **Física** (`CharacterController::floatLevel` en el motor; el nado y sus límites los aplica el juego,
+  en `Samurai`), con los umbrales de ICO escalados de su chico a 1,75 m:
   - desde 0,24 m de agua se está "en el agua": gotas al correr y ondas; cuanto más hondo, más lento
     (hasta la mitad con el agua por el pecho);
   - desde 1,32 m (sale por debajo de 1,26 m) no se hace pie: el personaje flota con el pecho a ras de
@@ -727,14 +719,14 @@ caminar o correr. Además:
 - Un parámetro de fuerza permite quedar flácido, tambalearse tras un golpe y recuperarse poco a poco.
 
 ## Limitaciones conocidas
-- No hay pipeline de assets: ni texturas ni modelos importados. Los materiales del terreno son procedurales.
+- No se importan modelos: las mallas se generan por código (`MeshBuilder`). Las texturas se hornean
+  fuera del motor y se cargan como KTX2.
 - El HUD solo usa una fuente bitmap 5x7 en mayúsculas y quita los acentos.
 - La luz de faroles y hogueras es solo emisiva más bloom; aún no hay luces puntuales.
 - Con la ventana sin foco, Windows puede limitar la presentación a la frecuencia del monitor (~60 FPS).
-- No hay resolución dinámica automática ni timestamps de GPU.
+- No hay resolución dinámica automática.
 - Las animaciones se generan por código (poses clave). Aún no se importan clips ni hay retargeting.
 - El skinning es de dos huesos por vértice: en flexiones extremas (codo cerrado, rodilla en el
   salto) la piel se estrecha un poco.
-- Las constelaciones rojas del boceto del cuerpo no están pintadas: con el kimono cerrado no se verían.
 - El estilo gráfico es más caro que el PS2 por la vegetación (copas lisas con más polígonos): en la
   RX 6600 a 1600×900 en calidad Alta da unos 220–260 FPS de día y unos 300–380 de noche.
