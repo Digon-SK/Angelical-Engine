@@ -1,6 +1,6 @@
 #include "Device.h"
 #include "platform/Window.h"
-#include <GLFW/glfw3.h>
+#include <SDL3/SDL_vulkan.h>  // despues de Vk.h: usa los tipos de Vulkan de volk
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -28,9 +28,13 @@ bool Device::init(Window& window, bool validation) {
     }
 
     // --- Extensiones y capas de instancia
-    u32 glfwCount = 0;
-    const char** glfwExt = glfwGetRequiredInstanceExtensions(&glfwCount);
-    std::vector<const char*> extensions(glfwExt, glfwExt + glfwCount);
+    Uint32 sdlCount = 0;
+    const char* const* sdlExt = SDL_Vulkan_GetInstanceExtensions(&sdlCount);
+    if (!sdlExt) {
+        HZ_ERROR("SDL_Vulkan_GetInstanceExtensions: %s", SDL_GetError());
+        return false;
+    }
+    std::vector<const char*> extensions(sdlExt, sdlExt + sdlCount);
 
     u32 extCount = 0;
     vkEnumerateInstanceExtensionProperties(nullptr, &extCount, nullptr);
@@ -81,7 +85,10 @@ bool Device::init(Window& window, bool validation) {
         vkCreateDebugUtilsMessengerEXT(m_instance, &dci, nullptr, &m_messenger);
     }
 
-    VK_CHECK(glfwCreateWindowSurface(m_instance, window.handle(), nullptr, &m_surface));
+    if (!SDL_Vulkan_CreateSurface(window.handle(), m_instance, nullptr, &m_surface)) {
+        HZ_ERROR("SDL_Vulkan_CreateSurface: %s", SDL_GetError());
+        return false;
+    }
     if (!pickPhysicalDevice()) return false;
     if (!createDevice()) return false;
 

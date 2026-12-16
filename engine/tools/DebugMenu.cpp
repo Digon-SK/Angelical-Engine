@@ -1,7 +1,6 @@
 #include "DebugMenu.h"
 #include "Engine.h"
 #include "core/Log.h"
-#include <GLFW/glfw3.h>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -168,8 +167,8 @@ void DebugMenu::update(Engine& e, float dt) {
         m_unblockNext = false;
     }
     m_statusTime = std::max(0.0f, m_statusTime - dt);
-    const bool ctrl = in.rawDown(GLFW_KEY_LEFT_CONTROL) || in.rawDown(GLFW_KEY_RIGHT_CONTROL);
-    if (ctrl && in.rawPressed(GLFW_KEY_M)) {
+    const bool ctrl = in.rawDown(Key::LeftControl) || in.rawDown(Key::RightControl);
+    if (ctrl && in.rawPressed(Key::M)) {
         m_open = !m_open;
         if (m_open) {
             m_prevPaused = e.dayNight.paused;
@@ -177,7 +176,7 @@ void DebugMenu::update(Engine& e, float dt) {
         } else {
             e.dayNight.paused = m_prevPaused;
         }
-    } else if (m_open && in.rawPressed(GLFW_KEY_ESCAPE)) {
+    } else if (m_open && in.rawPressed(Key::Escape)) {
         m_open = false;
         e.dayNight.paused = m_prevPaused;
     }
@@ -187,9 +186,9 @@ void DebugMenu::update(Engine& e, float dt) {
     }
     in.blocked = true;
 
-    if (in.rawPressed(GLFW_KEY_PAGE_DOWN) || in.rawPressed(GLFW_KEY_TAB)) m_page = (m_page + 1) % 3;
-    if (in.rawPressed(GLFW_KEY_PAGE_UP)) m_page = (m_page + 2) % 3;
-    if (m_page == 2 && (in.rawPressed(GLFW_KEY_PAGE_DOWN) || in.rawPressed(GLFW_KEY_PAGE_UP) || in.rawPressed(GLFW_KEY_TAB)))
+    if (in.rawPressed(Key::PageDown) || in.rawPressed(Key::Tab)) m_page = (m_page + 1) % 3;
+    if (in.rawPressed(Key::PageUp)) m_page = (m_page + 2) % 3;
+    if (m_page == 2 && (in.rawPressed(Key::PageDown) || in.rawPressed(Key::PageUp) || in.rawPressed(Key::Tab)))
         selectKey(e, m_key);
 
     build(e, m_items);
@@ -203,24 +202,24 @@ void DebugMenu::update(Engine& e, float dt) {
         }
     };
     if (m_items[size_t(sel)].kind == Item::Header) move(1);
-    if (repeat(e, GLFW_KEY_DOWN, dt, m_repDown)) move(1);
-    if (repeat(e, GLFW_KEY_UP, dt, m_repUp)) move(-1);
+    if (repeat(e, Key::Down, dt, m_repDown)) move(1);
+    if (repeat(e, Key::Up, dt, m_repUp)) move(-1);
 
-    if (ctrl && in.rawPressed(GLFW_KEY_S)) {
+    if (ctrl && in.rawPressed(Key::S)) {
         const bool a = saveEffects(e), b = saveTimeCycle(e);
         status(a && b ? "Guardado: " + e.iniPath + " y " + e.timeCyclePath : "ERROR al guardar (mira la consola)");
         return;
     }
 
-    const bool shift = in.rawDown(GLFW_KEY_LEFT_SHIFT) || in.rawDown(GLFW_KEY_RIGHT_SHIFT);
-    const bool alt = in.rawDown(GLFW_KEY_LEFT_ALT) || in.rawDown(GLFW_KEY_RIGHT_ALT);
+    const bool shift = in.rawDown(Key::LeftShift) || in.rawDown(Key::RightShift);
+    const bool alt = in.rawDown(Key::LeftAlt) || in.rawDown(Key::RightAlt);
     const float mult = shift ? 10.0f : alt ? 0.1f : 1.0f;
     Item& it = m_items[size_t(sel)];
     float dir = 0.0f;
-    if (repeat(e, GLFW_KEY_RIGHT, dt, m_repRight)) dir += 1.0f;
-    if (repeat(e, GLFW_KEY_LEFT, dt, m_repLeft)) dir -= 1.0f;
+    if (repeat(e, Key::Right, dt, m_repRight)) dir += 1.0f;
+    if (repeat(e, Key::Left, dt, m_repLeft)) dir -= 1.0f;
     if (dir != 0.0f) adjust(it, dir, mult);
-    if (in.rawPressed(GLFW_KEY_ENTER) || in.rawPressed(GLFW_KEY_KP_ENTER) || in.rawPressed(GLFW_KEY_SPACE)) {
+    if (in.rawPressed(Key::Enter) || in.rawPressed(Key::KpEnter) || in.rawPressed(Key::Space)) {
         if (it.kind == Item::Action && it.action) it.action();
         else if (it.kind == Item::Bool) adjust(it, 1.0f, 1.0f);
     }

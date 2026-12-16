@@ -1,14 +1,17 @@
 #pragma once
 #include "core/Types.h"
+#include "platform/KeyCodes.h"
 #include <glm/vec2.hpp>
 
-struct GLFWwindow;
+union SDL_Event;
 
 namespace hz {
-// Codigos de tecla = codigos GLFW (GLFW_KEY_*)
+class Window;
+
+// Codigos de tecla = hz::Key::* (mismos valores que GLFW_KEY_*); botones = hz::MouseButton::*
 class Input {
 public:
-    void attach(GLFWwindow* window);
+    void attach(Window& window);  // la ventana reenvia sus eventos de teclado y raton
     void beginFrame();  // llamar antes de pollEvents
 
     bool down(int key) const { return !blocked && rawDown(key); }
@@ -23,7 +26,7 @@ public:
     bool rawDown(int key) const { return key >= 0 && key < kMaxKeys && m_keys[key]; }
     bool rawPressed(int key) const { return key >= 0 && key < kMaxKeys && m_keys[key] && !m_prevKeys[key]; }
     // Posicion del cursor en pixeles de la ventana (origen arriba-izquierda)
-    glm::vec2 mousePos() const { return glm::vec2(m_lastCursor); }
+    glm::vec2 mousePos() const { return m_cursor; }
     float scrollDelta() const { return blocked ? 0.0f : m_scroll; }
 
     // Inyeccion de entrada (pruebas automaticas, repeticiones, mandos virtuales): llamar despues de pollEvents
@@ -32,19 +35,17 @@ public:
     void injectMouseDelta(const glm::vec2& d) { m_mouseDelta += d; }
     void injectScroll(float d) { m_scroll += d; }
 
+    // Lo llama Window::pollEvents con cada evento de SDL
+    void handleEvent(const SDL_Event& e);
+
 private:
     static constexpr int kMaxKeys = 512;
-    static void onKey(GLFWwindow* w, int key, int scancode, int action, int mods);
-    static void onMouseButton(GLFWwindow* w, int button, int action, int mods);
-    static void onCursor(GLFWwindow* w, double x, double y);
-    static void onScroll(GLFWwindow* w, double dx, double dy);
 
     bool m_keys[kMaxKeys] = {};
     bool m_prevKeys[kMaxKeys] = {};
     bool m_mouse[8] = {};
     bool m_prevMouse[8] = {};
-    glm::dvec2 m_lastCursor{0.0};
-    bool m_firstCursor = true;
+    glm::vec2 m_cursor{0.0f};
     glm::vec2 m_mouseDelta{0.0f};
     float m_scroll = 0.0f;
 };

@@ -68,7 +68,7 @@ int Engine::run(Application& app, int argc, char** argv) {
         HZ_ERROR("No se pudo crear la ventana");
         return 1;
     }
-    if (!std::getenv("HZ_NO_INPUT")) input.attach(window.handle());  // capturas automaticas: sin teclado ni raton
+    if (!std::getenv("HZ_NO_INPUT")) input.attach(window);  // capturas automaticas: sin teclado ni raton
 
     TerrainParams tp;
     tp.seed = u32(config.getInt("world.seed", int(tp.seed)));
