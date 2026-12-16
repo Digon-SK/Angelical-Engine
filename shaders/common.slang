@@ -102,7 +102,7 @@ bool mapIsRiver(float2 worldXZ) {
     int2 t = clamp(int2(uv * float2(sz)), int2(0), sz - 1);
     return (uint(mapHeightTex.Load(int3(t, 0)).g * 65535.0 + 0.5) & 1u) != 0u;
 }
-// Texturas de superficie (assets/textures/surfaces.hztex): array RGBA (rgb color sRGB, a = altura)
+// Texturas de superficie (assets/textures/surfaces.ktx2): array RGBA (rgb color sRGB, a = altura)
 [[vk::binding(6, 0)]] Sampler2DArray surfaceTex;
 #define TEX_GRASS 0
 #define TEX_DRYGRASS 1
@@ -290,7 +290,7 @@ float3 macroGrime(float3 albedo, float3 world, float3 N, float k) {
 }
 
 // Color medio de una capa (ultimo mip, 1x1): para usar la textura como detalle sobre el color de vertice
-// Tarjetas de alta resolucion (assets/textures/cards_hi.hztex): copia a mas resolucion de las
+// Tarjetas de alta resolucion (assets/textures/cards_hi.ktx2): copia a mas resolucion de las
 // ultimas capas del array principal (las de los pinos importados). Sin archivo es 1x1 y se usa el
 // principal. La media (surfaceMean) sigue saliendo del principal: es la misma imagen.
 [[vk::binding(11, 0)]] Sampler2DArray cardHiTex;

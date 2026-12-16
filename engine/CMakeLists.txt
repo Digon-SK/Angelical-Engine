@@ -20,6 +20,7 @@ target_compile_definitions(hz_engine PUBLIC
     $<$<PLATFORM_ID:Windows>:VK_USE_PLATFORM_WIN32_KHR NOMINMAX WIN32_LEAN_AND_MEAN>)
 
 target_link_libraries(hz_engine PUBLIC Vulkan::Headers SDL3::SDL3-static box3d::box3d)
+target_link_libraries(hz_engine PRIVATE meshoptimizer ktx_read)
 
 if(MSVC)
     target_compile_options(hz_engine PRIVATE /W4 /wd4100 /wd4201 /wd4324 /wd4505 /MP /permissive- /Zc:__cplusplus /utf-8

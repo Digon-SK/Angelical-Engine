@@ -110,9 +110,9 @@ struct RenderSettings {
     bool wireframe = false;
     // Texturas de superficie (estilo sexta generacion): terreno por bioma + mallas triplanares
     bool textures = true;
-    std::string surfaceTextures = "assets/textures/surfaces.hztex";
-    std::string cardTextures = "assets/textures/cards_hi.hztex";  // tarjetas importadas a mas resolucion
-    std::string skyTexture = "assets/textures/clouds.hzsky";  // atlas de nubes (objetos aparte del cielo)
+    std::string surfaceTextures = "assets/textures/surfaces.ktx2";
+    std::string cardTextures = "assets/textures/cards_hi.ktx2";  // tarjetas importadas a mas resolucion
+    std::string skyTexture = "assets/textures/clouds.ktx2";  // atlas de nubes (objetos aparte del cielo)
     float textureAnisotropy = 2.0f;
     // Prelight de vertice (luz horneada en terreno y mallas): oclusion ambiental [0,1] y la parte
     // de ella que tambien oscurece la luz directa (rincones y aleros oscuros incluso al sol)

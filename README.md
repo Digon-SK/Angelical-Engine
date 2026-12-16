@@ -208,7 +208,7 @@ Colossus, GTA San Andreas, Red Dead Redemption). Se toman solo principios técni
   - El compresor está en `tools/bcn.py` (numpy): eje principal y mínimos cuadrados
     para el color, 8 niveles para el alfa (altura o recorte).
   - `python tools/bake_textures.py --size 128` hornea la versión grande.
-  - El formato es `HZTEX002`. BC es obligatorio en la GPU: se suben comprimidas tal cual.
+  - El contenedor es KTX2 (lo carga libktx). BC es obligatorio en la GPU: se suben comprimidas tal cual.
   - Cada textura conserva su paleta indexada de 256 colores (CLUT, como en la consola) antes de
     comprimirse, y tiene mipmaps:
   - suelos: hierba, hierba seca, tierra, arena, arena coralina, barro, musgo, hojarasca, flores,
@@ -264,7 +264,7 @@ Colossus, GTA San Andreas, Red Dead Redemption). Se toman solo principios técni
 
   Los detalles (briznas, guijarros, grietas, juntas) se dibujan grandes y con contraste, para que se
   lean a 128 px y a 448 líneas. Se generan con `tools/bake_textures.py`, que
-  escribe `assets/textures/surfaces.hztex` y una hoja de contacto en
+  escribe `assets/textures/surfaces.ktx2` y una hoja de contacto en
   `docs/texturas_preview.png`.
 - **Terreno por bioma.**
   - Cada bioma tiene su textura de suelo. Se mezclan entre los 4 texeles vecinos del mapa con pesos
@@ -486,7 +486,7 @@ ICO). El cielo y las nubes son cosas separadas.
     cielo que tienen detrás.
   - Su color sale de la paleta de la hora (panza azulada, cara al sol blanca). Tapan el sol y las
     estrellas.
-  - Las formas están en `assets/textures/clouds.hzsky`: un atlas de 8 nubes de 256×128 con mipmaps.
+  - Las formas están en `assets/textures/clouds.ktx2`: un atlas de 8 nubes de 256×128 con mipmaps.
 - **Nubes "volumetricas"** (al volar alto): bancos de bruma que se atraviesan con la cámara libre o
   desde las cumbres. Imitan las de los sandbox de PS2 de 2004. La técnica se estudió en gta-reversed
   (`CClouds::VolumetricClouds*`), solo como referencia; el código y la textura son propios.

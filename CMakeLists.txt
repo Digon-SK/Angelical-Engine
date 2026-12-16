@@ -79,7 +79,32 @@ FetchContent_Declare(box3d
     GIT_TAG        v0.1.0
     GIT_SHALLOW    TRUE)
 
-FetchContent_MakeAvailable(vulkan_headers volk vma sdl3 glm box3d)
+# --- meshoptimizer: orden de indices y vertices de las mallas (cache de vertices, overdraw, fetch)
+FetchContent_Declare(meshoptimizer
+    GIT_REPOSITORY https://github.com/zeux/meshoptimizer.git
+    GIT_TAG        v1.3
+    GIT_SHALLOW    TRUE)
+
+# --- libktx (KTX-Software): lectura de texturas KTX2 (solo la biblioteca de lectura, ktx_read).
+# Se baja el tarball de la version: el repositorio trae imagenes de test pesadas (~210 MB, una vez
+# por carpeta de build). Sin git no puede deducir su version: se le pasa.
+set(KTX_GIT_VERSION_FULL v4.4.2 CACHE STRING "" FORCE)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+foreach(opt KTX_FEATURE_TESTS KTX_FEATURE_TOOLS KTX_FEATURE_DOC KTX_FEATURE_JNI KTX_FEATURE_PY
+            KTX_FEATURE_VK_UPLOAD KTX_FEATURE_GL_UPLOAD KTX_FEATURE_ETC_UNPACK)
+    set(${opt} OFF CACHE BOOL "" FORCE)
+endforeach()
+# ktx_read 4.4.2 enlaza ktxTexture1 aunque solo se lea KTX2: sin KTX1 falla el enlazado
+set(KTX_FEATURE_KTX1 ON CACHE BOOL "" FORCE)
+set(KTX_FEATURE_LOADTEST_APPS "" CACHE STRING "" FORCE)
+FetchContent_Declare(ktx
+    URL      https://github.com/KhronosGroup/KTX-Software/archive/refs/tags/v4.4.2.tar.gz
+    URL_HASH SHA256=9412cb45045a503005acd47d98f9e8b47154634a50b4df21e17a1dfa8971d323
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+
+FetchContent_MakeAvailable(vulkan_headers volk vma sdl3 glm box3d meshoptimizer ktx)
+# de KTX-Software solo se compila lo que enlaza el motor (ktx_read), no la biblioteca completa
+set_property(DIRECTORY ${ktx_SOURCE_DIR} PROPERTY EXCLUDE_FROM_ALL TRUE)
 
 # --- Vulkan SDK obligatorio: el compilador de shaders sale del SDK (no hay alternativa)
 if(NOT DEFINED ENV{VULKAN_SDK})

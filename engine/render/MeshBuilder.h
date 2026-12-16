@@ -14,7 +14,7 @@ class MeshBuilder {
 public:
     MeshBuilder& color(const vec3& rgb, float wind = 0.0f);
     MeshBuilder& wind(float w);
-    // Textura de las primitivas siguientes (capa de assets/textures/surfaces.hztex, -1 = ninguna)
+    // Textura de las primitivas siguientes (capa de assets/textures/surfaces.ktx2, -1 = ninguna)
     // repetida cada 'tile' metros en espacio local (triplanar). 'own' (0..1) = cuanto sustituye
     // el color propio de la textura al tono del vertice (0 = solo detalle sobre el color dado).
     MeshBuilder& surface(int layer, float tile = 1.0f, float own = 0.0f) {

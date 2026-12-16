@@ -102,7 +102,7 @@ public:
         uv = glm::clamp((uv + 0.5f) * 0.5f, vec2(0.0f), vec2(1.0f));
         return u32(uv.x * 65535.0f + 0.5f) | (u32(uv.y * 65535.0f + 0.5f) << 16);
     }
-    // Capas extra de los arrays de texturas (privado/textures/*_extra.hztex, solo en local): la
+    // Capas extra de los arrays de texturas (privado/textures/*_extra.ktx2, solo en local): la
     // primera es extraLayerBase() (0 = no hay)
     u32 extraLayerBase() const { return m_extraLayerBase; }
     u32 extraLayerCount() const { return m_extraLayerCount; }
