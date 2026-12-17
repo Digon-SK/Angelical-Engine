@@ -29,10 +29,6 @@ struct FrameUniforms {
     glm::ivec4 lighting;
     vec4 lightingParams;
     // Estilo grafico: paleta por hora del dia (lineal)
-    vec4 gSkyTop;     // rgb, w = activo
-    vec4 gHorizon;    // rgb, w = capas de niebla
-    vec4 gLight;      // rgb, w = punteado
-    vec4 gShadow;     // rgb, w = -
     vec4 worldMap;    // mapa del mundo: x,z minimos, 1/lado, altura minima
     vec4 worldMap2;   // x rango de altura, y = 1 si hay mapa
     vec4 calmWater;   // puerto en calma: x,z minimos, x,z maximos (el mar no hace espuma de orilla dentro)
@@ -43,6 +39,9 @@ struct FrameUniforms {
     vec4 skyBand;     // rgb franja blanquecina del horizonte (= color de la niebla), w = nubes encendidas
     vec4 cloudLit;    // rgb nube al sol
     vec4 cloudShade;  // rgb panza de la nube
+    vec4 volCloudLit;    // nubes volumetricas (timecyc): rgb x la luz del sol
+    vec4 volCloudShade;  // rgb x el relleno del cielo en su sombra
+    vec4 underwater;     // x = camara bajo el agua, y = superficie sobre la camara (m), z = densidad del agua (1/m)
     // Sombras prelight horneadas contra la luz del momento (PrelightShadows): capa = nivel*2 + hueco
     vec4 prelight[4];  // xz esquina de la textura relativa a la camara, z = 1/lado, w = referencia - camara.y
     vec4 prelightMix;  // x,y peso del hueco 1 de cada nivel, z = activo, w = sombras de mancha
@@ -142,6 +141,8 @@ public:
     void setExtraWaters(const std::vector<WaterBody>& w) { m_extraWaters = w; }
     // Superficie del agua de este fotograma (WaterSim::gpuData, kGpuVec4 vec4). Debe seguir viva hasta render()
     void setWaterData(const void* data) { m_waterData = data; }
+    // Altura de la superficie del agua (con la ola) en la vertical de la camara; -1000 si alli no hay agua
+    void setCameraWaterSurface(float y) { m_camWaterSurface = y; }
     UiRenderer& ui() { return m_ui; }
     float aspect() const { return m_internalH ? float(m_internalW) / float(m_internalH) : 1.0f; }
 
@@ -260,6 +261,10 @@ private:
     Image m_refrDepth;  // y su profundidad (binding 17)
     u32 m_refrW = 1, m_refrH = 1;
     const void* m_waterData = nullptr;
+    float m_camWaterSurface = -1000.0f;
+    bool m_underwater = false;
+    mat4 m_underwaterInvVp{1.0f};
+    float m_underwaterAbove = 0.0f;
     VkFramebuffer m_reflFb = VK_NULL_HANDLE;
     VkSampler m_reflSampler = VK_NULL_HANDLE;
     u32 m_reflW = 1, m_reflH = 1;

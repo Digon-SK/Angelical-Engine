@@ -81,6 +81,9 @@ bool DebugMenu::saveEffects(Engine& e) {
         {"post.vc_tint_g", iniFloat(p.vcTint[1])},
         {"post.vc_tint_b", iniFloat(p.vcTint[2])},
         {"post.ico_diffusion", iniFloat(p.icoDiffusion)},
+        {"post.glare", b(p.glare)},
+        {"post.glare_intensity", iniFloat(p.glareIntensity)},
+        {"post.glare_threshold", iniFloat(p.glareThreshold)},
         {"post.ico_tint_r", iniFloat(p.icoTint[0])},
         {"post.ico_tint_g", iniFloat(p.icoTint[1])},
         {"post.ico_tint_b", iniFloat(p.icoTint[2])},
@@ -92,6 +95,7 @@ bool DebugMenu::saveEffects(Engine& e) {
         {"post.trail_persistence", iniFloat(p.trailPersistence)},
         {"post.trails_reproject", iniFloat(p.trailsReproject)},
         {"post.trail_tint_r", iniFloat(p.trailTint[0])},
+        {"render.painted_clouds", b(s.paintedClouds)},
         {"render.vol_clouds", b(s.volClouds.enabled)},
         {"render.vol_cloud_base", iniFloat(s.volClouds.base)},
         {"render.vol_cloud_top", iniFloat(s.volClouds.top)},
@@ -315,6 +319,9 @@ void DebugMenu::buildEffects(Engine& e, std::vector<Item>& items) {
     flt("ICO: difusion", &p.icoDiffusion, 0.0f, 1.0f, 1.0f / 128.0f);
     color("ICO: tinte de la difusion", p.icoTint, 2.0f);
     color("ICO: ganancia (HighLight)", p.icoGain, 2.0f);
+    boolean("Destello (filtro PS2 / ICO)", &p.glare);
+    flt("Destello: intensidad", &p.glareIntensity, 0.0f, 3.0f, 0.05f);
+    flt("Destello: umbral", &p.glareThreshold, 0.0f, 0.99f, 0.01f);
     flt("Moderno: intensidad", &p.bloomIntensity, 0.0f, 1.0f, 0.005f);
     flt("Clásico: umbral", &p.bloomThreshold, 0.0f, 4.0f, 0.05f);
     flt("Clásico: intensidad", &p.bloomLegacyIntensity, 0.0f, 3.0f, 0.05f);
@@ -323,6 +330,8 @@ void DebugMenu::buildEffects(Engine& e, std::vector<Item>& items) {
     flt("Persistencia", &p.trailPersistence, 0.0f, 0.95f, 0.01f);
     flt("Seguir a la cámara", &p.trailsReproject, 0.0f, 1.0f, 0.05f);
     color("Tinte de la estela", p.trailTint, 1.5f);
+    header("NUBES PINTADAS (CIELO)");
+    boolean("Activadas", &e.settings.paintedClouds);
     header("NUBES VOLUMÉTRICAS");
     {
         VolumetricCloudSettings& v = e.settings.volClouds;
@@ -488,9 +497,13 @@ void DebugMenu::buildTimeCycle(Engine& e, std::vector<Item>& items) {
     color("Ambiente del cielo", &k.ambientSky, 8.0f, 0.01f);
     color("Ambiente del suelo", &k.ambientGround, 8.0f, 0.01f);
     flt("Exposición", &k.exposure, 0.001f, 50.0f, 0.03f, true);
+    flt("Tamaño del sol x", &k.sunSize, 0.1f, 10.0f, 0.05f);
     header("NIEBLA");
     color("Color de la niebla", &k.fog, 4.0f, 0.01f);
     flt("Densidad x", &k.fogDensity, 0.0f, 10.0f, 0.05f);
+    header("NUBES VOLUMÉTRICAS");
+    color("Nube con luz x", &k.volCloudLit, 3.0f, 0.01f);
+    color("Nube en sombra x", &k.volCloudShade, 3.0f, 0.01f);
     header("CIELO PINTADO");
     color("Arriba", &k.sky.top, 1.0f, 0.01f);
     color("Medio", &k.sky.mid, 1.0f, 0.01f);

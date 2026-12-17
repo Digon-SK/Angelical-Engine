@@ -7,29 +7,16 @@ namespace hz {
 class Config;
 
 enum class LightingMode : i32 {
+    // el aspecto del juego usa VertexEmulated; las otras dos quedan para pasadas internas y pruebas
     PerPixel = 0,         // iluminacion por fragmento (Blinn-Phong normalizado + Fresnel)
     PerVertex = 1,        // Gouraud clasico: luz calculada en el vertex shader
-    Cel = 2,              // cel shading: bandas cuantizadas + borde (rim) + contorno
     VertexEmulated = 3,   // per-pixel que imita per-vertex (geometry shader + baricentricas)
-    Graphic = 4,          // ilustracion: luz/sombra en dos tonos planos, sombras tintadas, punteado
-    Count
 };
 
 // ColourFilter: filtro de color de la era PS2 (resplandor sin umbral, tintado, desplazado y saturado)
 enum class BloomMode : i32 { Off = 0, Legacy = 1, Modern = 2, ColourFilter = 3, Ico = 4, Count };
 enum class YCbCrMatrix : i32 { BT601 = 0, BT709 = 1, BT2020 = 2 };
 enum class QualityPreset : i32 { Potato = 0, Low = 1, Medium = 2, High = 3, Ultra = 4 };
-// Estilo visual global (combinacion de tecnicas): independiente del preset de calidad
-enum class VisualStyle : i32 {
-    Modern = 0,       // per-pixel, ACES, bloom moderno, FXAA
-    PS2Stylized = 1,  // 448 lineas, cel shading, contornos, bloom clasico, color saturado, niebla densa
-    PS2Classic = 2,   // 448 lineas, Gouraud per-vertex, bloom clasico, sin contornos
-    Graphic = 3,      // ilustracion/fondo pintado: dos tonos, niebla por capas, cielo plano, tinta
-    SixthGen = 4,     // sexta generacion texturizada: texturas 128px, per-vertex emulado per-pixel,
-                      // resplandor sobreexpuesto, neblina luminosa (ICO/SotC, GTA SA, RDR)
-    Count
-};
-
 struct PostSettings {
     BloomMode bloom = BloomMode::Modern;
     float bloomIntensity = 0.06f;      // moderno: mezcla fisica
@@ -85,6 +72,13 @@ struct PostSettings {
     float icoDiffusion = 40.0f / 128.0f;
     float icoTint[3] = {139.0f / 128.0f, 136.0f / 128.0f, 132.0f / 128.0f};
     float icoGain[3] = {149.0f / 128.0f, 149.0f / 128.0f, 140.0f / 128.0f};  // la cascada (taki.ssb)
+    // Destello: lo que llega a blanco en la escena (los brillos del sol en el agua, el disco del sol) se
+    // extiende en un halo que entra en el filtro PS2 / la imagen de ICO y en los trails. Los bloom clasico y
+    // moderno ya lo hacen con su umbral.
+    bool glare = true;
+    float glareIntensity = 0.08f;
+    float glareThreshold = 0.97f;  // luminancia de la escena (0-1) desde la que empieza a brillar: solo lo que ya
+                                   // satura (los brillos del sol), no el agua clara de alrededor
     // Trails: la imagen anterior se arrastra sobre la nueva (realimentacion), estelas en las luces
     // y en el movimiento de camara
     bool trails = false;
@@ -99,19 +93,14 @@ struct PostSettings {
     float chromaticAberration = 0.0f;
     float filmGrain = 0.02f;
     bool dithering = true;
-    bool paperGrain = false;           // grano estatico de papel (no parpadea como el de pelicula)
     int posterizeLevels = 0;           // 0 = desactivado (look retro con p.ej. 32)
-    bool outlines = false;             // contorno por profundidad (para cel shading)
-    float outlineThickness = 1.0f;
     bool fxaa = true;
     float sharpen = 0.0f;
 };
 
 struct RenderSettings {
     QualityPreset preset = QualityPreset::High;
-    VisualStyle style = VisualStyle::Modern;
-    LightingMode lighting = LightingMode::PerPixel;
-    int celBands = 3;
+    LightingMode lighting = LightingMode::VertexEmulated;
     float rimStrength = 0.35f;
     float specularStrength = 1.0f;
     bool psxVertexSnap = false;       // "jitter" de vertices estilo consola de 32 bits
@@ -170,6 +159,7 @@ struct RenderSettings {
 
     // Atmosfera
     bool clouds = true;
+    bool paintedClouds = false;  // nubes pintadas del cielo (clouds.slang); las volumetricas van aparte
     VolumetricCloudSettings volClouds;  // nubes "volumetricas" al volar alto (render/VolumetricClouds.h)
     float fogDensity = 0.00012f;
     float fogHeightFalloff = 0.0035f;
@@ -182,7 +172,7 @@ struct RenderSettings {
     PostSettings post;
 
     void applyPreset(QualityPreset p);
-    void applyStyle(VisualStyle s);
+    void applyLook();  // el aspecto del juego (sexta generacion texturizada); el unico estilo
     void load(const Config& cfg);
     void save(Config& cfg) const;
 };
@@ -190,5 +180,4 @@ struct RenderSettings {
 const char* toString(LightingMode m);
 const char* toString(BloomMode m);
 const char* toString(QualityPreset p);
-const char* toString(VisualStyle s);
 } // namespace hz

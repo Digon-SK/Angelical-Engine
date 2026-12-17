@@ -33,6 +33,9 @@ struct TimeCycleKey {
     float filterAmount = 1.0f;             // multiplicador de post.vc_glow
     float trails = 1.0f;                   // multiplicador de post.trail_persistence
     WaterColors water;
+    float sunSize = 1.0f;  // tamano del disco del sol (x el de fabrica); tambien el de su reflejo en el agua
+    vec3 volCloudLit{1.0f};    // nubes volumetricas: multiplica la luz del sol que reciben (su cara al sol)
+    vec3 volCloudShade{1.0f};  // y la del cielo que rellena su sombra (su panza)
 };
 
 // Ciclo de tiempo editable: N franjas horarias con todos los colores de la escena; entre franjas

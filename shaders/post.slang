@@ -72,6 +72,23 @@ float4 brightMain([[vk::location(0)]] float2 uv) : SV_Target0 {
     return float4(min(c, float3(64.0)), 1.0);
 }
 
+// --- Destello: cada pixel de 1/4 de resolucion toma el mas brillante de su bloque de 4 x 4 (un brillo de un
+// pixel no se pierde en la media) y deja pasar lo que supera el umbral. pc.a.xy = texel de entrada, pc.b.x = umbral
+[shader("fragment")]
+float4 glareMain([[vk::location(0)]] float2 uv) : SV_Target0 {
+    float2 t = pc.a.xy;
+    int2 base = int2(uv / t) - 2;
+    float3 best = float3(0.0);
+    float th = pc.b.x;
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x) {
+            float3 c = tex0.Load(int3(base + int2(x, y), 0)).rgb;
+            float w = smoothstep(th, 1.0, luminance(c));
+            best = max(best, c * w);
+        }
+    return float4(best, 1.0);
+}
+
 // --- Blur de Kawase: 4 lecturas por pasada con offset creciente (muy barato en GPUs antiguas)
 [shader("fragment")]
 float4 kawaseMain([[vk::location(0)]] float2 uv) : SV_Target0 {

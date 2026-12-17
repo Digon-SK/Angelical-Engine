@@ -139,8 +139,8 @@ corren con las variantes sólidas y el orden de nodos:
 - Con otro juego usando la GPU a la vez, las pasadas largas se inflan mucho. Se compara siempre con
   medidas alternadas.
 
-La resolución interna por defecto es el 100 % de la ventana (`render_scale`). Los estilos PS2 y
-`internal_height = 448` fijan 448 líneas.
+La resolución interna por defecto es el 100 % de la ventana (`render_scale`). `internal_height = 448`
+fija las 448 líneas de la consola.
 
 ### GPU
 - Reversed-Z con plano lejano infinito (precisión de profundidad para distancias de kilómetros).
@@ -319,26 +319,7 @@ Colossus, GTA San Andreas, Red Dead Redemption). Se toman solo principios técni
   sombras levantadas (`ambient_boost`), resolución interna completa y color algo lavado.
 - `render.textures = false` vuelve al color de vértice.
 
-## Dirección de arte: estilo "Gráfico" (F1)
-Imita un fondo pintado de animación: color plano, formas redondeadas, spray y neblina por capas.
-Las referencias están en `docs/referencias_arte`. De ellas se toman solo
-principios de estilo, ningún personaje ni diseño concreto.
-- **Luz en dos tonos.** Cada superficie tiene un tono de luz y uno de sombra tintada (lavanda de
-  día, índigo de noche), sin brillos especulares.
-- **Punteado de spray.** Cerca de la cámara, la frontera luz/sombra se resuelve con puntos redondos
-  de spray fijos en el mundo, no con un corte limpio.
-- **Paleta según la hora.** Cielo en degradado plano, luz, sombra y niebla cambian con la altura del
-  sol: amanecer rosa, día turquesa y menta, atardecer rosa y naranja, noche índigo.
-- **Niebla por capas.** Perspectiva aérea escalonada en 6 capas: las montañas lejanas se apilan como
-  recortes de papel.
-- **Terreno pintado.** Manchas grandes de color plano con bordes limpios (musgo, verde amarillento,
-  verde azulado), roca lavanda, arena cálida y un salpicado fino de motas claras y oscuras.
-- **Vegetación.**
-  - Copas en forma de "hongo", de dos tonos: cara alta clara, vientre plano y oscuro y gotas
-    colgando del borde. Cerezos rosa a lavanda, arces rojo anaranjado, pinos verde azulado.
-  - Troncos casi negros y curvos, con ramas finas que se enroscan en espiral fuera de la copa.
-  - Hierba de briznas grandes y curvas, oscura en la base y clara en la punta. La recorren olas de
-    ráfaga que la doblan y la aclaran.
+## Personajes
 - **Personajes con skinning en la GPU** (`Renderer::drawSkinned`): una sola piel lisa y continua de
   pocos polígonos, al modo de ICO. Los huesos de cada personaje van como instancias extra en el mismo
   SSBO y el vértice lleva dos huesos y su peso en el campo `fx`. Los modelos y su atlas los aporta el
@@ -346,14 +327,11 @@ principios de estilo, ningún personaje ni diseño concreto.
 - **Luz de personaje al estilo de ICO** (`characterLight` en `shading.slang`): sol
   envolvente sin terminador duro, sombras que no los apagan, relleno del cielo sin su tinte azul,
   halo de silueta más fuerte a contraluz y color algo lavado.
-- Contornos de tinta, grano de papel y FXAA. Los estilos PS2 siguen disponibles con F1.
 
 ## Iluminación
-- **Per-pixel**: Blinn-Phong normalizado + Fresnel de Schlick, luz ambiental hemisférica.
-- **Per-vertex** (Gouraud): luz evaluada en el vertex shader.
-- **Cel shading**: bandas configurables con borde antialiasado, brillo duro según rugosidad, rim light.
-- **Gráfico**: dos tonos con sombra tintada y punteado de spray (ver arriba).
-- **Per-vertex emulado por pixel** (por defecto en "Sexta generación"):
+El motor tiene un solo estilo, el de sexta generación (`RenderSettings::applyLook`). Los estilos Moderno,
+PS2 estilizado (cel shading y contornos), PS2 clásico y Gráfico (ilustración) se quitaron con su código.
+- **Per-vertex emulado por pixel** (el del juego):
   - Cada fragmento recibe los valores sin interpolar de los 3 vértices de su triángulo, mediante
     `VK_KHR_fragment_shader_barycentric` (`pervertexEXT`).
   - Evalúa el mismo modelo de luz que el vertex shader Gouraud (difusa, especular y ambiente
@@ -365,7 +343,8 @@ principios de estilo, ningún personaje ni diseño concreto.
   - Cuesta casi lo mismo que el per-pixel normal: unos 370 FPS frente a 380 con 40.000 instancias en
     una RX 6600.
   - La extensión es obligatoria: no hay variante con geometry shader ni caída a per-vertex real.
-- Opcional: *snap* de vértices estilo PSX.
+- Per-pixel (Blinn-Phong + Fresnel) y per-vertex (Gouraud) quedan para pasadas internas y pruebas.
+- Opcional: *snap* de vértices estilo PSX (`render.psx_vertex_snap`).
 - **Sombras prelight según la hora** (por defecto, `engine/render/PrelightShadows`). No hay sombras
   dinámicas ni se dibuja la escena desde el sol. En su lugar, una textura imita la luz horneada de
   los juegos de PS2 y se rehace en segundo plano cuando el sol se mueve.
@@ -505,6 +484,11 @@ ICO). El cielo y las nubes son cosas separadas.
     con su profundidad: las tapa el monte. Luego se reescalan respetando los bordes y se mezclan
     sobre la imagen de la escena antes del post. Cuestan unos 0,25-0,3 ms de GPU (RX 6600, 1600×900).
   - Código: `engine/render/VolumetricClouds.cpp` y `shaders/vol_clouds.slang`.
+  - También se reflejan en el agua (ver Agua).
+  - Su color se ajusta por franja en el timecyc (`volCloudLit`, `volCloudShade`: multiplican la luz del sol en su
+    cara y el relleno del cielo en su sombra; Ctrl+M › Timecyc › Nubes volumétricas).
+  - Las nubes pintadas del cielo (`clouds.slang`, las planas de antes) van apagadas por defecto:
+    `render.painted_clouds = true` o Ctrl+M › Efectos › Nubes pintadas las vuelve a encender.
   - Claves en `[render]`, con los nombres y valores del ejemplo: `vol_cloud_scale` (0,3; el ejemplo usa 1,
     pensado para una caja vista de cerca: en el cielo da copos de unos 500 m),
     `vol_cloud_threshold` (0,65), `vol_cloud_density` (64), `vol_cloud_height_factor` (2),
@@ -548,6 +532,8 @@ de la luna sigue siendo astronómica; el timecyc solo decide los colores (`engin
   `horizon`, `band`, `cloudLit`, `cloudShade`; sRGB) · `filterTint` (filtro PS2, × `post.vc_tint`)
   · `filterAmount` (× `post.vc_glow`) · `trails` (× `post.trail_persistence`) · `water` (color del
   agua: `deep` honda, `tint` de lo sumergido, `reflection` del reflejo; sRGB; si falta, el de fábrica).
+  · `sunSize` (tamaño del disco del sol, × el de fábrica; si falta, 1). El sol no se dibuja en el reflejo
+  plano del agua: su reflejo son los brillos del agua, que se ensanchan con él.
   Los colores son `[r, g, b]`. `"enabled": false` lo desactiva. Se admiten comentarios `//` al leer (al guardar
   desde el juego se pierden); una clave desconocida o un valor mal escrito se rechaza con la línea
   y columna del error en la consola.
@@ -577,7 +563,7 @@ de la luna sigue siendo astronómica; el timecyc solo decide los colores (`engin
   comentarios y el resto del archivo se respetan); el timecyc, en `assets/timecyc.json`. Ambos se
   copian también al árbol de fuentes (`engine.ini` y `assets/timecyc.json` de la raíz), porque CMake
   vuelve a copiar esos archivos a `build/bin` al configurar y pisaría lo guardado.
-  Ojo: las claves guardadas en `engine.ini` mandan sobre lo que fija el estilo (`render.style`).
+  Ojo: las claves guardadas en `engine.ini` mandan sobre lo que fija el estilo (`applyLook`).
 - "Descartar cambios" recarga el archivo correspondiente.
 
 ## Post-procesado
@@ -663,7 +649,10 @@ Box3D (`engine/physics/WaterSim`). Vale para toda el agua: mar, lagos, ríos, fo
   se quiebra en zigzag en vez de ondularse.
 - El fondo del estanque de ICO es casi negro. Aquí el suelo mojado se oscurece y se funde con la hondura
   hacia el color del agua honda; un cuerpo sumergido conserva su color (`refractDepth` distingue uno de otro).
-- El reflejo lleva las nubes pintadas (`clouds.slang`), no las volumétricas, que son un efecto de pantalla.
+- El reflejo lleva las nubes pintadas (`clouds.slang`) y las volumétricas: tras la pasada del reflejo, la
+  misma nube (misma red de luz y viento, preparada una vez por fotograma en `VolumetricClouds::prepare`) se
+  marcha desde la cámara reflejada, bajo el plano del agua, a un cuarto de la resolución del reflejo, y se funde
+  sobre su imagen con su profundidad (`recordReflection`). Cuesta unos 0,2 ms.
 - **Colores**: los tres (agua honda, tinte de lo sumergido y del reflejo) salen del timecyc, por franja
   horaria. De fábrica son los de ICO.
 - **Reflejo plano**: `Renderer::chooseReflectionPlane` elige el agua más cercana al jugador (hasta 40 m); si
@@ -674,7 +663,6 @@ Box3D (`engine/physics/WaterSim`). Vale para toda el agua: mar, lagos, ríos, fo
   `render.water_reflection_scale` cambia su resolución.
 - **Efectos** (`water_fx.slang`, sprites que suman luz): abanicos de arcos de las brazadas, corona y
   penacho de las caídas y gotas.
-- El estilo Graphic mantiene su agua plana en bandas, sin la malla cercana ni los efectos.
 
 **Oleaje con Box3D** (`WaterSim`). El agua son columnas: cuerpos dinámicos que solo pueden subir y bajar,
 unidos a sus vecinas por fuerzas. Hay dos rejillas de 64 × 64, cada una en su propio mundo de Box3D, que
@@ -688,10 +676,60 @@ siguen al jugador:
   velocidad del frente (1,8 m/s). ICO las saca de una fórmula; aquí salen de la física, así que rebotan en
   las orillas y se cruzan.
 - El personaje y las cajas suben y bajan con la superficie (`WaterSim::offset`).
+- **Física solo cerca**: las columnas a más de `physics.water_radius` (12 m) del jugador en la rejilla
+  cercana, o de `physics.water_swell_radius` (80 m) en el mar de fondo, y las de tierra, se desactivan en
+  Box3D (`WaterSim::updateSim`) y siguen solas el temblor de ICO o la ola de mar abierto (apagada en lo
+  somero), sin ondas ni rebotes. Un margen amortiguado dentro del radio se come las ondas que llegan al
+  borde, y la columna que entra en el radio arranca con el movimiento que llevaba: no se ve el corte. Con
+  el jugador en el mar quedan con física unas 2200 de 4650 columnas con agua y el paso baja de 0,8 a 0,5 ms.
+- **El sol reflejado** (`sunReflection` en `water.slang`): su forma es la del sol. En agua lisa (con el mar de
+  fondo) la imagen del sol y de un círculo del cielo alrededor de él es redonda, como en un espejo, y ese círculo
+  (`GLINT_RADIUS`, 0,2 rad) es el contorno del reflejo. Las ondas solo desvían el rayo reflejado dentro de él
+  (`GLINT_SPREAD`), igual en todas direcciones, y deciden qué trozos dan en el sol: el dibujo de dentro, no la
+  forma. Ese dibujo sale de las normales del agua: las pendientes de las esquinas de la rejilla de 0,5 m, leídas
+  en suave en un punto que un ruido arrastra hasta ~1 m (`glintGridSlope`, sin filas ni rombos) y sumadas a su
+  copia girada 90° (el temblor se inclina más hacia un lado: sin eso el reflejo salía curvado, como un plátano,
+  mirando desde arriba). De lejos, donde una celda ya no cabe en un píxel, el mismo dibujo se lee a más escala
+  (dos potencias de 2 fundidas, cada celda mide al menos `GLINT_MIN_PX` píxeles) y sigue hecho de trozos hasta el
+  horizonte. La malla, la normal y el reflejo del agua no cambian. Alrededor queda un resplandor suave y redondo.
+  No hay sol donde no llega: la sombra horneada (montes, edificios) y las manchas de los personajes lo apagan,
+  igual que el cielo cubierto. Su luz pasa de blanco a propósito para que la recoja el
+  **destello** del post (`post.glare`, `glare_intensity` 0,08, `glare_threshold` 0,97: solo lo que ya satura, no el agua clara;
+  un solo desenfoque corto, para que el halo quede pegado al brillo; y el filtro PS2 no corre lo quemado a los
+  píxeles de al lado, así el reflejo no se funde en una mancha con el agua clara): con el filtro PS2 o la
+  imagen de ICO, lo que llega a blanco se toma a 1/4 de resolución (el píxel más claro de cada bloque de
+  4 × 4, así un brillo de un píxel no se pierde), se desenfoca y se suma a la imagen antes del filtro, que
+  lo tinta y lo extiende, y de ahí entra en los trails. Los bloom clásico y moderno ya lo hacen con su umbral.
 - Coste (RX 6600, 1600×900): 0,7 ms de CPU por paso de física (60 por segundo) en un foso y
-  1,1 ms en el mar; en la GPU, 0,2–0,5 ms el agua y 0,2–0,8 ms el reflejo. `HZ_GPU_PROF=1` lo escribe en el log
+  1,1 ms en el mar (sin el radio); en la GPU, 0,2–0,5 ms el agua y 0,2–0,8 ms el reflejo. `HZ_GPU_PROF=1` lo escribe en el log
   ("CPU agua").
 
+- **Bajo el agua**: el motor mira cada fotograma si la cámara está por debajo de la superficie
+  (`WaterSim::surfaceAt` → `Renderer::setCameraWaterSurface`, `frame.underwater`). Mide la superficie tal como se
+  dibuja: la ola interpolada como en la GPU, los triángulos de la malla cercana y el mar de fondo suavizado como
+  `wsSwell`. Con otra cuenta, a ras de la superficie, el efecto y la imagen no coincidían y parpadeaba. Entonces
+  todo se ve a través del agua. Está montado en la niebla (`applyUnderwater` en `common.slang`, la usan el
+  terreno, los modelos, el cielo, las nubes y el agua):
+  - Lo sumergido se tiñe con `waterTint`.
+  - Con la distancia se cierra hacia el tono del agua tal como se ve desde arriba en el timecyc: lo hondo
+    (`waterDeep`) por `waterTint` más el cielo por `waterReflect`. Es más claro hacia la superficie y más oscuro
+    cuanto más honda va la cámara (`kUnderwaterDensity` 0,14/m: ~7 m claros, casi nada a 20 m).
+  - Solo cuenta el tramo del rayo por debajo de la superficie: lo de arriba se cierra hasta ella.
+  - La superficie vista desde abajo (`water.slang`) es la ventana de Snell: en un cono de ~48,6° alrededor de la
+    vertical se ve lo de arriba (la copia de la escena sin agua) movido por las ondas. Fuera está la reflexión
+    total: la superficie es un espejo de lo que hay bajo el agua (el fondo, lo sumergido), leído de la misma copia
+    en la dirección reflejada y cerrado con el agua del tramo de más. Antes era un color liso: la superficie salía
+    como una banda oscura cortada en seco en el horizonte. Las mismas ondas que rompen el sol reflejado rizan el
+    espejo y el filo de la ventana.
+  - Las estelas, coronas y gotas (`water_fx.slang`) son de la cara de arriba: con la cámara dentro no se dibujan.
+  - El agua se dibuja sin recorte por el plano cercano (depth clamp): con la cámara a milímetros de la superficie,
+    el agua de delante caía dentro de los 0,1 m del plano cercano y por el hueco se veía el cielo desde abajo o el
+    fondo seco desde arriba.
+  - En el post (`composite.slang`) la imagen se mece con dos ondas cruzadas y flotan motas (`waterMotes`): polvo
+    quieto en el agua, anclado al mundo con una deriva lenta, buscado en 8 capas desde el ojo. Unos píxeles a
+    cualquier distancia, tapadas por lo que está delante, perdidas en el agua con la distancia y del color de la
+    propia imagen, aclarado. Solo por debajo de la superficie: con la cámara a ras del agua, la mitad de arriba de
+    la imagen es aire y ahí no hay motas.
 - **Física** (`CharacterController::floatLevel` en el motor; el nado y sus límites los aplica el juego,
   en `Samurai`), con los umbrales de ICO escalados de su chico a 1,75 m:
   - desde 0,24 m de agua se está "en el agua": gotas al correr y ondas; cuanto más hondo, más lento
@@ -728,5 +766,3 @@ caminar o correr. Además:
 - Las animaciones se generan por código (poses clave). Aún no se importan clips ni hay retargeting.
 - El skinning es de dos huesos por vértice: en flexiones extremas (codo cerrado, rodilla en el
   salto) la piel se estrecha un poco.
-- El estilo gráfico es más caro que el PS2 por la vegetación (copas lisas con más polígonos): en la
-  RX 6600 a 1600×900 en calidad Alta da unos 220–260 FPS de día y unos 300–380 de noche.

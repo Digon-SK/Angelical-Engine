@@ -6,9 +6,7 @@
 
 #define LIGHT_PER_PIXEL 0
 #define LIGHT_PER_VERTEX 1
-#define LIGHT_CEL 2
 #define LIGHT_VERTEX_EMULATED 3
-#define LIGHT_GRAPHIC 4
 
 struct FrameUBO {
     float4x4 viewProj;        // relativo a la camara
@@ -18,7 +16,7 @@ struct FrameUBO {
     float4x4 shadowMatrix[4];
     float4 cascadeSplits;   // distancia de vista al final de cada cascada
     float4 cameraWorld;     // xyz posicion de camara, w = tiempo (s)
-    float4 sunDir;          // xyz, w = intensidad del disco solar
+    float4 sunDir;          // xyz, w = tamano del disco solar (x el de fabrica, del timecyc)
     float4 moonDir;         // xyz, w = fase lunar
     float4 lightDir;        // luz principal (sol/luna), w = 1 si hay sombras
     float4 lightColor;      // rgb radiancia, w = cascadas activas
@@ -30,10 +28,6 @@ struct FrameUBO {
     float4 screen;          // xy tamano, zw 1/tamano
     int4 lighting;       // x modo, y bandas cel, z calidad PCF, w snap PSX
     float4 lightingParams;  // x rim, y especular, z resolucion snap, w texel de sombra
-    float4 gSkyTop;         // estilo grafico: rgb cielo alto, w = activo
-    float4 gHorizon;        // rgb horizonte, w = capas de niebla
-    float4 gLight;          // rgb luz plana, w = punteado
-    float4 gShadow;         // rgb tinte de sombra
     float4 worldMap;        // mapa del mundo: x,z minimos, 1/lado, altura minima
     float4 worldMap2;       // x rango de altura, y = 1 si hay mapa
     float4 calmWater;       // puerto en calma: xz minimos, xz maximos
@@ -43,6 +37,9 @@ struct FrameUBO {
     float4 skyBand;         // rgb franja del horizonte (= niebla), w = opacidad de las nubes
     float4 cloudLit;        // rgb nube al sol
     float4 cloudShade;      // rgb panza de la nube
+    float4 volCloudLit;     // nubes volumetricas (timecyc): rgb x la luz del sol
+    float4 volCloudShade;   // rgb x el relleno del cielo en su sombra
+    float4 underwater;      // x = camara bajo el agua, y = superficie sobre la camara (m), z = densidad del agua (1/m)
     float4 prelight[4];     // sombras prelight (nivel*2 + hueco): xz esquina relativa a la camara, z = 1/lado, w = ref - camara.y
     float4 prelightMix;     // x,y peso del hueco 1 de cada nivel, z = activo, w = manchas
     float4 blobs[8];        // manchas bajo los personajes: xyz pies relativos a la camara, w radio
@@ -358,21 +355,6 @@ float hash13(float3 p3) {
     p3 += dot(p3, p3.zyx + 31.32);
     return frac((p3.x + p3.y) * p3.z);
 }
-// Punteado de spray: puntos redondos con jitter en una rejilla proyectada segun la cara
-// dominante de la normal. 'coverage' 0..1 = fraccion aproximada de area cubierta.
-float sprayDots(float3 world, float3 N, float coverage, float density) {
-    float3 an = abs(N);
-    float2 uv = an.y > max(an.x, an.z) ? world.xz : (an.x > an.z ? world.zy : world.xy);
-    uv *= density;
-    float2 cell = floor(uv);
-    float2 f = frac(uv) - 0.5;
-    float2 o = float2(hash12(cell), hash12(cell + 17.31)) - 0.5;
-    float d = length(f - o * 0.45);
-    float r = sqrt(clamp(coverage, 0.0, 1.0)) * 0.66 * (0.75 + 0.5 * hash12(cell + 5.13));
-    float aa = 0.08;
-    return 1.0 - smoothstep(r - aa, r + aa, d);
-}
-
 float valueNoise(float2 p) {
     float2 i = floor(p), f = frac(p);
     float2 u = f * f * (3.0 - 2.0 * f);
@@ -690,19 +672,6 @@ float prelightShadow(float3 rel, float3 N) {
 
 
 // --- Niebla por capas del estilo grafico -------------------------------------
-// Perspectiva aerea de fondo pintado: la distancia se cuantiza en capas (cada cordillera queda
-// como una silueta plana de un solo tono) y el color de las capas lejanas tira hacia el cielo.
-float3 applyGraphicFog(float3 color, float3 relPos) {
-    float dist = length(relPos);
-    float f = 1.0 - exp(-dist * frame.fogColor.w);
-    float layers = frame.gHorizon.w;
-    float q = f * layers;
-    float stepped = (floor(q) + smoothstep(0.9, 1.0, frac(q))) / layers;  // (sin fwidth: tambien lo compilan los vertex shaders)
-    f = lerp(f, stepped, 0.7) * 0.94;
-    float3 fogCol = lerp(frame.fogColor.rgb, frame.gHorizon.rgb, smoothstep(0.55, 0.95, f)) / max(frame.ambientSky.w, 1e-3);
-    return lerp(color, fogCol, f);
-}
-
 // --- Cielo pintado ----------------------------------------------------------
 // Los colores del cielo se eligen en pantalla (como un fondo pintado) y se pasan a escena
 // deshaciendo la exposicion: el cielo se ve con el tono exacto de la paleta.
@@ -749,9 +718,32 @@ float reflectClip(float3 rel) {
 float sceneExposure() { return frame.skyHorizon.w; }
 float4 toSceneTarget(float4 c) { return float4(c.rgb * sceneExposure(), c.a); }
 
+// --- Bajo el agua ----------------------------------------------------------------------------------------
+// Con la camara bajo la superficie (frame.underwater) todo se ve a traves del agua, con los mismos colores que el
+// agua vista desde arriba (water.slang): lo sumergido se tiñe con waterTint y, con la distancia, se cierra hacia el
+// color del agua honda con la luz de la hora (waterDeep), el del fondo de la poza. Solo cuenta el tramo del rayo
+// que va por debajo de la superficie (lo de arriba, visto por la ventana de la superficie, se cierra hasta ella).
+float3 underwaterColor(float3 dir) {
+    float3 light = pow(saturate((frame.ambientSky.rgb + frame.lightColor.rgb * 0.25) * sceneExposure()), float3(1.0 / 2.2));
+    float3 deep = frame.waterDeep.rgb * max(light.r, max(light.g, light.b));
+    // el tono del agua es el que tiene vista desde arriba (water.slang, en el espacio de la pantalla): lo hondo por el
+    // tinte de lo sumergido mas el cielo por el tinte del reflejo. Asi sale de como este el agua en el timecyc
+    float3 tone = deep * frame.waterTint.rgb + frame.waterReflect.rgb * skyGradient(0.35);
+    // mas claro hacia la superficie, mas oscuro hacia el fondo y cuanto mas hondo esta la camara
+    tone *= lerp(0.5, 1.2, saturate(dir.y * 0.6 + 0.45)) * lerp(1.0, 0.55, saturate(frame.underwater.y / 12.0));
+    return pow(saturate(tone), float3(2.2)) / max(sceneExposure(), 1e-4);
+}
+float3 applyUnderwater(float3 color, float3 relPos) {
+    if (frame.underwater.x < 0.5) return color;
+    float dist = length(relPos);
+    float3 dir = relPos / max(dist, 1e-4);
+    float under = dir.y > 1e-4 ? min(dist, frame.underwater.y / dir.y) : dist;
+    color *= lerp(float3(1.0), pow(frame.waterTint.rgb, float3(2.2)), saturate(under * 2.0));
+    return lerp(color, underwaterColor(dir), 1.0 - exp(-under * frame.underwater.z));
+}
+
 // --- Niebla atmosferica con altura ------------------------------------------
 float3 applyFog(float3 color, float3 relPos) {
-    if (frame.gSkyTop.w > 0.5) return applyGraphicFog(color, relPos);
     float dist = length(relPos);
     float3 dir = relPos / max(dist, 1e-4);
     float camY = frame.cameraWorld.y - frame.ambientGround.w;
@@ -771,5 +763,5 @@ float3 applyFog(float3 color, float3 relPos) {
     float viewDist = frame.fogParams.y;
     float d = saturate((dist - viewDist * 0.3) / (viewDist * 0.58));
     fogAmount = 1.0 - (1.0 - fogAmount) * (1.0 - d * d * (3.0 - 2.0 * d));
-    return lerp(color, skyHorizonScene(dir), fogAmount);
+    return applyUnderwater(lerp(color, skyHorizonScene(dir), fogAmount), relPos);
 }

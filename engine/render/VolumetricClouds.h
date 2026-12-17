@@ -53,15 +53,34 @@ public:
     void init(Device& device, RenderPassCache& passes, VkFormat hdrFormat, VkDescriptorSetLayout sceneSetLayout, VkPipelineCache cache);
     void shutdown();
     void resize(u32 w, u32 h, int divisor, VkImageView hdrView, VkImageView depthView);
+    // la imagen del reflejo del agua (sale boca abajo: viewport sin invertir) y su profundidad
+    void resizeReflection(u32 w, u32 h, VkImageView colorView, VkImageView depthView);
     void destroyTargets();
-    // Fuera de la pasada de la escena: marcha (baja resolucion) + fundido sobre la imagen HDR
-    void record(VkCommandBuffer cmd, VkDescriptorSet sceneSet, const VolumetricCloudSettings& s, float time, dvec3 cameraPos,
-                vec3 lightDir);
+    // Una vez por fotograma, fuera de toda pasada y antes de dibujar: deriva del viento y red de luz
+    void prepare(VkCommandBuffer cmd, VkDescriptorSet sceneSet, const VolumetricCloudSettings& s, float time, dvec3 cameraPos,
+                 vec3 lightDir);
+    // marcha (baja resolucion) + fundido sobre la imagen: la escena y el reflejo del agua (con su set de escena,
+    // el de la camara reflejada). Las dos usan la misma nube, la misma red de luz y el mismo viento.
+    void record(VkCommandBuffer cmd, VkDescriptorSet sceneSet);
+    void recordReflection(VkCommandBuffer cmd, VkDescriptorSet reflSceneSet);
     int divisor() const { return m_divisor; }
 
 private:
+    struct Target {
+        Image low;
+        VkFramebuffer lowFb = VK_NULL_HANDLE, hdrFb = VK_NULL_HANDLE;
+        DescriptorPool pool;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        u32 w = 0, h = 0, lowW = 0, lowH = 0;
+        bool flipped = false;  // imagen boca abajo (reflejo)
+    };
     void createNoiseTextures();
     void createLightGrid(RenderPassCache& passes);
+    void destroyTarget(Target& t);
+    void buildTarget(Target& t, u32 w, u32 h, int divisor, VkImageView colorView, VkImageView depthView);
+    void draw(VkCommandBuffer cmd, VkDescriptorSet sceneSet, Target& t);
+    void pass(VkCommandBuffer cmd, VkRenderPass rp, VkFramebuffer fb, u32 w, u32 h, VkPipeline pipe, VkDescriptorSet sceneSet,
+              VkDescriptorSet set);
 
     Device* m_device = nullptr;
     VkFormat m_hdrFormat = VK_FORMAT_UNDEFINED;
@@ -73,13 +92,11 @@ private:
     Image m_grid;  // red de luz: los 9 niveles uno al lado del otro en una textura 2D R16F
     VkFramebuffer m_gridFb = VK_NULL_HANDLE;
     VkSampler m_point = VK_NULL_HANDLE, m_linear = VK_NULL_HANDLE, m_repeat = VK_NULL_HANDLE;
-    DescriptorPool m_pool;
-    VkDescriptorSet m_set = VK_NULL_HANDLE;
-    Image m_low;
+    Target m_main, m_refl;
     Image m_shapeNoise, m_detailNoise;  // 3D: 128^3 y 64^3 RGBA8
-    VkFramebuffer m_lowFb = VK_NULL_HANDLE, m_hdrFb = VK_NULL_HANDLE;
-    u32 m_w = 0, m_h = 0, m_lowW = 0, m_lowH = 0;
     int m_divisor = 4;
+    bool m_enabled = false;
+    vec4 m_push[8] = {};  // parametros del fotograma (prepare); cada destino pone su tamano y orientacion
     // deriva del viento acumulada (m), en doble para que no pierda precision con las horas
     dvec2 m_windOffset{0.0};
     float m_prevTime = -1.0f;

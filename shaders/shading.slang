@@ -52,50 +52,6 @@ void loadVaryings(SurfaceFragIn i) {
 }
 #endif
 
-// Cel shading: diffuse cuantizado en bandas con transicion suave + especular duro + rim
-LightResult evalCel(float3 N, float3 V, float3 L, float3 radiance, float shadow, float roughness) {
-    LightResult r;
-    float bands = float(max(frame.lighting.y, 1));
-    float ndl = max(dot(N, L), 0.0) * shadow;
-    float level = ndl * bands;
-    float stepped = floor(level);
-    // borde antialiasado entre bandas (ancho = derivada en pantalla)
-    float edge = max(fwidth(level) * 1.5, 1e-3);
-    float q = (stepped + smoothstep(1.0 - edge, 1.0, frac(level))) / bands;
-    r.diffuse = radiance * q;
-    float3 H = normalize(L + V);
-    // brillo duro: mas pequeno y debil cuanto mas rugoso (la tierra casi no brilla)
-    float gloss = saturate(1.0 - roughness);
-    float spec = step(lerp(0.999, 0.97, gloss), max(dot(N, H), 0.0)) * step(0.01, ndl) * gloss * gloss;
-    float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0) * frame.lightingParams.x;
-    r.specular = radiance * spec * 0.6 * frame.lightingParams.y + (radiance * 0.15 + frame.ambientSky.rgb) * rim * step(0.05, ndl);
-    return r;
-}
-
-
-// Estilo grafico: dos tonos planos (luz / sombra tintada), sin brillos. La frontera entre
-// ambos se "pinta a spray": un punteado fijo en el mundo que se deshace hacia la sombra.
-float3 evalGraphic(float3 albedo, float3 N, float3 L, float shadow, float3 relPos, float viewDepth) {
-    float ndl = dot(N, L);
-    float lit = saturate(ndl) * shadow;
-    float3 world = relPos + frame.cameraWorld.xyz;
-    const float threshold = 0.22;
-    float edge = max(fwidth(lit) * 1.2, 1e-3);
-    float hard = smoothstep(threshold - edge, threshold + edge, lit);
-    // Cerca de la camara la frontera luz/sombra se resuelve con puntos de spray: la cobertura
-    // de luz crece de 0 (sombra) a 1 (luz) a lo largo de una banda ancha alrededor del umbral.
-    float near = saturate(1.0 - viewDepth / 45.0) * frame.gLight.w;
-    float t = hard;
-    if (near > 0.0) {
-        float coverage = saturate((lit - threshold) / 0.14 + 0.5);
-        float dots = max(sprayDots(world, N, coverage, 30.0), step(0.97, coverage));
-        t = lerp(hard, dots, near);
-    }
-    float3 light = frame.gLight.rgb;
-    float3 shade = frame.gShadow.rgb * (0.92 + 0.08 * N.y);
-    return albedo * lerp(shade, light, t);
-}
-
 // Luz de personaje (jugador y peatones; mallas con skinning, mesh.slang), al estilo de ICO: envolvente y
 // lavada. El sol rodea el cuerpo sin un terminador duro, la sombra no lo apaga del todo, el cielo lo rellena
 // con fuerza y la silueta se enciende a contraluz (el bloom la convierte en el halo de los personajes de
@@ -212,22 +168,12 @@ float3 shadeSurface(float3 albedo, float roughness, float3 emissive) {
     int mode = frame.lighting.x;
     if (mode == LIGHT_PER_VERTEX) {
         color = albedo * (ambient + vin.vDiffuse * shadow) + vin.vSpecular * shadow;
-    } else if (mode == LIGHT_GRAPHIC) {
-        // la paleta ya esta en valores de pantalla: se compensa la exposicion automatica
-        color = evalGraphic(albedo, N, L, shadow, relPos, vin.viewDepth) / max(frame.ambientSky.w, 1e-3);
-        emissive /= max(frame.ambientSky.w, 1e-3);
-    } else if (mode == LIGHT_CEL) {
-        LightResult l = evalCel(N, V, L, radiance, shadow, roughness);
-        // ambiente aplanado: sin degradado arriba/abajo, pero conservando su intensidad
-        // (cuantizarlo en valores absolutos lo anulaba de noche)
-        float3 flatAmbient = lerp(frame.ambientGround.rgb, frame.ambientSky.rgb, 0.5 + 0.5 * step(0.0, N.y));
-        color = albedo * (flatAmbient + l.diffuse) + l.specular;
     } else {
         LightResult l = evalDirectional(N, V, L, radiance, roughness, frame.lightingParams.y);
         color = albedo * (ambient + l.diffuse * shadow) + l.specular * shadow;
     }
 #endif
-    if (vin.surf.w < -0.5 && frame.lighting.x != LIGHT_GRAPHIC)
+    if (vin.surf.w < -0.5)
         color = gIcoSpec >= 0.0 ? icoLight(albedo, gIcoSpec, gIcoRef, N, V, L, radiance, shadow, aoAmb)
                                 : characterLight(albedo, N, V, L, radiance, shadow, aoAmb);
     // Faroles (de noche): luz calida puntual, atenuacion suave hasta su radio y algo de luz envolvente

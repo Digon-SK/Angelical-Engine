@@ -490,7 +490,7 @@ void Renderer::createSceneTargets() {
         m_reflH = std::max(1u, u32(float(m_internalH) * rs));
         m_reflColor = createImage(m_device, {caps.hdrFormat, m_reflW, m_reflH, 1, 1, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT},
                                   "WaterReflection");
-        m_reflDepth = createImage(m_device, {caps.depthFormat, m_reflW, m_reflH, 1, 1, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT},
+        m_reflDepth = createImage(m_device, {caps.depthFormat, m_reflW, m_reflH, 1, 1, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT},
                                   "WaterReflectionDepth");
         VkImageView ra[2] = {m_reflColor.view, m_reflDepth.view};
         fi.pAttachments = ra;
@@ -517,6 +517,7 @@ void Renderer::createSceneTargets() {
     m_volHdrView = m_hdr.view;
     m_volDepthView = m_depth.view;
     m_volClouds.resize(m_internalW, m_internalH, m_settings->volClouds.halfResolution ? 2 : 4, m_hdr.view, m_depth.view);
+    if (m_reflColor.view) m_volClouds.resizeReflection(m_reflW, m_reflH, m_reflColor.view, m_reflDepth.view);
     m_stats.internalWidth = m_internalW;
     m_stats.internalHeight = m_internalH;
 }
@@ -701,6 +702,10 @@ void Renderer::createPipelines() {
     water.fragment = waterFs;
     water.blend = BlendMode::Premultiplied;  // el agua ya trae el fondo dentro (copia de la escena); el alfa solo funde bordes
     water.depthWrite = true;
+    // sin recorte por el plano cercano (0,1 m): con la camara a milimetros de la superficie, el agua de delante caia
+    // entera dentro de ese plano y por el hueco se veia el cielo desde abajo o el fondo seco desde arriba. Con el
+    // recorte apagado, lo que queda mas cerca se pega a la profundidad mas cercana y tapa lo demas, como debe
+    water.depthClamp = true;
     m_waterPipe = createGraphicsPipeline(m_device, water, m_pipelineCache);
     {   // estelas, coronas y gotas sobre el agua: sprites que suman
         VkShaderModule fv = sh("water_fx.vert.spv"), ff = sh("water_fx.frag.spv");
@@ -811,15 +816,19 @@ void Renderer::drawCapsule(const dvec3& a, const dvec3& b, float radius, const v
 // Agua que se refleja este fotograma: la masa de agua mas cercana por debajo de la camara (lago, agua de un
 // paraje) y, si no hay ninguna cerca, el mar. Solo hay un plano: el agua a otro nivel usa el cielo.
 static constexpr float kReflectZoom = 0.8f;  // ICO_REFLECT_ZOOM en shaders/water.slang
+static constexpr float kUnderwaterDensity = 0.14f;  // 1/m: bajo el agua se ve ~7 m claro y casi nada a 20 m
 void Renderer::chooseReflectionPlane(const dvec3& cam) {
     m_reflOn = false;
-    if (!m_settings->water || !m_settings->waterReflections || m_settings->lighting == LightingMode::Graphic) return;
+    if (!m_settings->water || !m_settings->waterReflections) return;
     const vec2 c(float(cam.x), float(cam.z));
     const float camY = float(cam.y);
     float best = 1e30f;
     auto consider = [&](float level, const vec2& mn, const vec2& mx, float reach) {
-        if (level > camY - 0.2f) return;  // por debajo del agua no hay reflejo que ver
-        const float d = glm::length(glm::clamp(c, mn, mx) - c) + (camY - level) * 0.25f;
+        // por debajo del agua no hay reflejo que ver. Pero solo por debajo: la camara de tercera persona baja hasta
+        // rozar el agua al mirar hacia arriba, y antes (con 0,2 m de margen) el agua del lado se descartaba, se tomaba
+        // el mar (a otra altura) y el agua solo enseñaba el cielo
+        if (level > camY - 0.02f) return;
+        const float d = glm::length(glm::clamp(c, mn, mx) - c) + std::max(camY - level, 0.0f) * 0.25f;
         if (d < reach && d < best) {
             best = d;
             m_reflPlane = level;
@@ -920,7 +929,7 @@ void Renderer::updateFrameData(FrameData& f, const Camera& camIn, const SkyState
     }
     u.cascadeSplits = vec4(splits[0], splits[1], splits[2], splits[3]);
     u.cameraWorld = vec4(vec3(cam.position), time);
-    u.sunDir = vec4(sky.sunDir, 1.0f);
+    u.sunDir = vec4(sky.sunDir, sky.sunSize);
     u.moonDir = vec4(sky.moonDir, sky.moonPhase);
     u.lightDir = vec4(L, cascades > 0 ? 1.0f : 0.0f);
     u.lightColor = vec4(sky.lightColor * m_settings->sunBoost, float(cascades));
@@ -936,37 +945,14 @@ void Renderer::updateFrameData(FrameData& f, const Camera& camIn, const SkyState
     u.fogColor = vec4(sky.fogColor, s.fogDensity * sky.fogDensity);
     u.fogParams = vec4(s.fogHeightFalloff, s.viewDistance, s.clouds ? 1.0f : 0.0f, 0.48f);
     u.screen = vec4(float(m_internalW), float(m_internalH), 1.0f / float(m_internalW), 1.0f / float(m_internalH));
-    u.lighting = glm::ivec4(int(s.lighting), s.celBands, s.pcfQuality, s.psxVertexSnap ? 1 : 0);
+    u.lighting = glm::ivec4(int(s.lighting), 0, s.pcfQuality, s.psxVertexSnap ? 1 : 0);
     u.lightingParams = vec4(s.rimStrength, s.specularStrength, s.psxSnapResolution, 1.0f / float(m_shadowRes));
     {
-        // Paleta del estilo grafico segun la elevacion del sol (colores de display -> lineal)
-        struct Key { float e; vec3 top, hor, fog, light, shadow; };
-        static const Key keys[] = {
-            {-0.30f, {0.05f, 0.06f, 0.19f}, {0.19f, 0.19f, 0.41f}, {0.16f, 0.16f, 0.35f}, {0.42f, 0.48f, 0.80f}, {0.17f, 0.17f, 0.37f}},
-            {-0.06f, {0.22f, 0.17f, 0.43f}, {0.80f, 0.44f, 0.60f}, {0.56f, 0.37f, 0.58f}, {0.85f, 0.56f, 0.64f}, {0.25f, 0.16f, 0.38f}},
-            {0.08f, {0.39f, 0.36f, 0.71f}, {1.00f, 0.67f, 0.62f}, {0.93f, 0.66f, 0.71f}, {1.00f, 0.80f, 0.64f}, {0.43f, 0.30f, 0.53f}},
-            {0.30f, {0.36f, 0.62f, 0.80f}, {0.93f, 0.88f, 0.80f}, {0.80f, 0.83f, 0.84f}, {1.00f, 0.95f, 0.85f}, {0.42f, 0.43f, 0.63f}},
-            {0.60f, {0.30f, 0.64f, 0.78f}, {0.80f, 0.93f, 0.88f}, {0.72f, 0.87f, 0.85f}, {1.00f, 0.98f, 0.92f}, {0.40f, 0.48f, 0.67f}},
-        };
-        const float e = sky.sunElevation;
-        size_t i = 0;
-        while (i + 2 < std::size(keys) && e > keys[i + 1].e) ++i;
-        const Key& a = keys[i];
-        const Key& b = keys[i + 1];
-        float t = glm::clamp((e - a.e) / (b.e - a.e), 0.0f, 1.0f);
-        t = t * t * (3.0f - 2.0f * t);
-        auto lin = [&](const vec3& x, const vec3& y) { return glm::pow(glm::mix(x, y, t), vec3(2.2f)); };
-        const bool graphic = s.lighting == LightingMode::Graphic;
-        u.gSkyTop = vec4(lin(a.top, b.top), graphic ? 1.0f : 0.0f);
-        u.gHorizon = vec4(lin(a.hor, b.hor), 6.0f);
-        u.gLight = vec4(lin(a.light, b.light), 1.0f);
-        u.gShadow = vec4(lin(a.shadow, b.shadow), 0.0f);
         u.worldMap = m_mapParams[0];
         u.worldMap2 = m_mapParams[1];
         u.calmWater = m_calmWater;
         u.worldMap2.z = (m_surfaceLayers > 1 && m_settings->textures) ? 1.0f : 0.0f;
         u.worldMap2.w = m_surfaceLayers > 1 ? 1.0f : 0.0f;  // tarjetas: el alpha test va siempre
-        if (graphic) u.fogColor = vec4(lin(a.fog, b.fog), s.fogDensity * sky.fogDensity);
     }
     {
         // Cielo pintado (cielos de N64/PS2): lo da el timecyc o la paleta por elevacion del sol
@@ -983,6 +969,8 @@ void Renderer::updateFrameData(FrameData& f, const Camera& camIn, const SkyState
         u.skyBand = vec4(lin(ps.band), s.clouds ? 1.0f : 0.0f);
         u.cloudLit = vec4(lin(ps.cloudLit), 0.0f);
         u.cloudShade = vec4(lin(ps.cloudShade), 0.0f);
+        u.volCloudLit = vec4(sky.volCloudLit, 0.0f);
+        u.volCloudShade = vec4(sky.volCloudShade, 0.0f);
     }
     // Sombras prelight (texturas horneadas en segundo plano) y manchas bajo los personajes
     m_matfx.setScale(m_settings->matfxEnv, m_settings->matfxBump, m_settings->matfxDual);
@@ -1029,6 +1017,14 @@ void Renderer::updateFrameData(FrameData& f, const Camera& camIn, const SkyState
     u.waterTint = vec4(sky.water.tint, 0.0f);
     u.waterReflect = vec4(sky.water.reflection, 0.0f);
     u.reflectInfo = vec4(0.0f, m_reflPlane, m_reflOn ? 1.0f : 0.0f, 0.0f);
+    {  // bajo el agua: la superficie (con su ola) por encima de la camara
+        const float above = m_camWaterSurface - float(cam.position.y);
+        const bool under = m_settings->water && m_camWaterSurface > -999.0f && above > 0.0f;
+        u.underwater = vec4(under ? 1.0f : 0.0f, std::max(above, 0.0f), kUnderwaterDensity, 0.0f);
+        m_underwater = under;
+        m_underwaterInvVp = u.invViewProj;
+        m_underwaterAbove = u.underwater.y;
+    }
     if (m_waterData) {
         std::memcpy(f.water.mapped, m_waterData, sizeof(vec4) * WaterSim::kGpuVec4);
         vmaFlushAllocation(m_device.allocator(), f.water.allocation, 0, VK_WHOLE_SIZE);
@@ -1354,6 +1350,18 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
     // --- Reflejo del agua: la escena reflejada en el plano del agua (sin el agua), a menos resolucion.
     // El viewport va SIN invertir: la imagen sale boca abajo y el giro de los triangulos que invierte el
     // espejo vuelve a ser el de siempre (mismos pipelines con su cull). El agua la lee con v = 1 - v.
+    // nubes volumetricas: deriva y red de luz una vez por fotograma, antes del reflejo (que tambien las lleva)
+    {
+        const int div = m_settings->volClouds.halfResolution ? 2 : 4;
+        if (div != m_volClouds.divisor()) {
+            vkDeviceWaitIdle(m_device.handle());
+            m_volClouds.resize(m_internalW, m_internalH, div, m_volHdrView, m_volDepthView);
+        }
+        VolumetricCloudSettings vs = m_settings->volClouds;
+        vs.enabled = vs.enabled && m_settings->clouds;
+        const vec3 cloudLight = sky.sunDir.y > -0.05f ? sky.sunDir : sky.moonDir;  // como lightDirection() del shader
+        m_volClouds.prepare(cmd, f.set, vs, time, camera.position, glm::normalize(cloudLight));
+    }
     if (m_reflOn && m_reflFb) {
         VkClearValue clears[2]{};
         clears[0].color = {{0, 0, 0, 1}};
@@ -1387,12 +1395,14 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_skyPipe);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         drawCalls++;
-        if (m_settings->clouds) {  // nubes pintadas: las volumetricas son un efecto de pantalla y no se reflejan
+        if (m_settings->clouds && m_settings->paintedClouds) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_cloudPipe);
             vkCmdDraw(cmd, 6, kCloudCount, 0, 0);
             drawCalls++;
         }
         vkCmdEndRenderPass(cmd);
+        // las nubes volumetricas, vistas desde la camara reflejada y fundidas sobre la imagen del reflejo
+        m_volClouds.recordReflection(cmd, f.reflSet);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_sceneLayout, 0, 1, &f.set, 0, nullptr);
     }
     stamp();  // reflejo
@@ -1458,7 +1468,7 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_skyPipe);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         drawCalls++;
-        if (m_settings->clouds) {  // nubes: objetos aparte, sobre el cielo y detras de todo lo demas
+        if (m_settings->clouds && m_settings->paintedClouds) {  // nubes pintadas: objetos aparte, sobre el cielo y detras de todo
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_cloudPipe);
             vkCmdDraw(cmd, 6, kCloudCount, 0, 0);
             drawCalls++;
@@ -1555,7 +1565,7 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
             }
             pushData[3] = vec4(0.0f);
             const vec4* ws = static_cast<const vec4*>(m_waterData);
-            if (ws && ws[0].w > 0.5f && m_settings->lighting != LightingMode::Graphic) {  // columnas de agua de Box3D alrededor del jugador
+            if (ws && ws[0].w > 0.5f) {  // columnas de agua de Box3D alrededor del jugador
                 const u32 cells = u32(WaterSim::kN - 1);
                 pushData[0] = vec4(float(cells), 4.0f, 0.0f, 0.0f);
                 pushData[1] = pushData[2] = vec4(0.0f);
@@ -1563,7 +1573,7 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
                 vkCmdDraw(cmd, cells * cells * 6, 1, 0, 0);
                 drawCalls++;
             }
-            if (ws && ws[1].w > 0.5f && m_settings->lighting != LightingMode::Graphic) {
+            if (ws && ws[1].w > 0.5f) {
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_waterFxPipe);
                 vkCmdDraw(cmd, 6, u32(ws[1].w), 0, 0);
                 drawCalls++;
@@ -1589,26 +1599,23 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
 
     // --- Nubes volumetricas: raymarching a baja resolucion con la profundidad de la escena, fundidas
     // sobre la imagen HDR antes del post (el bloom y la gradacion tambien les llegan)
-    {
-        const int div = m_settings->volClouds.halfResolution ? 2 : 4;
-        if (div != m_volClouds.divisor()) {
-            vkDeviceWaitIdle(m_device.handle());
-            m_volClouds.resize(m_internalW, m_internalH, div, m_volHdrView, m_volDepthView);
-        }
-        VolumetricCloudSettings vs = m_settings->volClouds;
-        vs.enabled = vs.enabled && m_settings->clouds;
-        const vec3 cloudLight = sky.sunDir.y > -0.05f ? sky.sunDir : sky.moonDir;  // como lightDirection() del shader
-        m_volClouds.record(cmd, f.set, vs, time, camera.position, glm::normalize(cloudLight));
-        if (vs.enabled) drawCalls += vs.vertexLight ? 3 : 2;
-    }
+    m_volClouds.record(cmd, f.set);
+    if (m_settings->volClouds.enabled && m_settings->clouds) drawCalls += m_reflOn ? 4 : 2;
     stamp();  // nubes
 
     // --- Post-procesado y salida a la swapchain
     VkExtent2D outExt = m_swapchain.extent();
     m_ui.prepare(m_frameIndex, outExt.width, outExt.height);
-    m_post.record(cmd, m_frameIndex, m_settings->post,
-                  {sky.exposure, time, camera.nearPlane, sky.filterTint, sky.filterAmount, sky.trailsAmount, m_postReproject,
-                   m_postReprojectValid},
+    PostProcess::FrameParams postFrame{sky.exposure, time, camera.nearPlane, sky.filterTint, sky.filterAmount, sky.trailsAmount,
+                                       m_postReproject, m_postReprojectValid, m_underwater};
+    if (m_underwater) {
+        postFrame.invViewProj = m_underwaterInvVp;
+        postFrame.cameraPos = vec3(glm::mod(camera.position, dvec3(512.0)));
+        postFrame.forward = camera.forward();
+        postFrame.waterDensity = kUnderwaterDensity;
+        postFrame.waterAbove = m_underwaterAbove;
+    }
+    m_post.record(cmd, m_frameIndex, m_settings->post, postFrame,
                   m_swapchainFbs[imageIndex],
                   [&](VkCommandBuffer c) { m_ui.record(c, m_frameIndex); });
     stamp();  // post

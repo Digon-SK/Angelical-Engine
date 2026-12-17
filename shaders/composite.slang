@@ -18,7 +18,11 @@ struct CompositeUBO {
     float4 screen;  // tamano de salida (xy), texel de entrada (zw)
     float4x4 reproject;  // (de los trails)
     float4 p12;  // ICO: ganancia rgb ("HighLight Color"/128), w = difusion (alfa 40/128)
-    float4 p13;  // ICO: tinte de la copia desenfocada ((139,136,132)/128)
+    float4 p13;  // ICO: tinte de la copia desenfocada ((139,136,132)/128), w = destello (filtro PS2 e ICO)
+    float4 p14;  // x = camara bajo el agua, y = tiempo
+    float4x4 invViewProj;  // bajo el agua: rayo de cada pixel (relativo a la camara)
+    float4 p15;  // xyz = camara (mod 512 m), w = densidad del agua (1/m)
+    float4 p16;  // xyz = hacia donde mira la camara, w = agua sobre la camara (m)
 };
 [[vk::binding(0, 1)]] ConstantBuffer<CompositeUBO> u;
 
@@ -43,7 +47,44 @@ float3 yCbCrToRgb(float3 v, float2 k) {
 
 float linearDepth(float d) { return u.p2.w / max(d, 1e-7); }  // Z invertida infinita
 
+// Motas bajo el agua: polvo y plancton quietos en el agua (ancladas al mundo, con una deriva lenta). Se buscan en
+// capas a distancias fijas del ojo: en cada una el punto del rayo cae en una celda del espacio que puede tener una
+// mota (azar por celda); si el punto esta cerca de ella, se ve. Las tapa lo que esta delante y se pierden en el agua
+// igual que el resto. Toman el color de la propia imagen, aclarado: van con el tono del agua
+float3 waterMotes(float2 uv, float3 c) {
+    float2 ndc = uv * 2.0 - 1.0;
+    float3 dir = normalize(mul(float4(ndc, 0.0, 1.0), u.invViewProj).xyz);
+    float zv = linearDepth(tex3.Sample(uv).r);
+    float hit = zv / max(dot(dir, u.p16.xyz), 0.05);
+    float3 drift = float3(0.05, 0.02, 0.035) * u.p14.y;
+    float glow = 0.0;
+    for (int k = 0; k < 8; ++k) {
+        float dm = 0.45 * pow(1.45, float(k));
+        if (dm > hit) break;
+        float cs = 0.16 * pow(1.45, float(k));       // celdas mayores lejos: las motas no se amontonan en la pantalla
+        float3 o = u.p15.xyz + drift + float(k) * 17.3;
+        float3 cell = floor((o + dir * dm) / cs);
+        float3 h = frac(sin(float3(dot(cell, float3(127.1, 311.7, 74.7)), dot(cell, float3(269.5, 183.3, 246.1)),
+                                   dot(cell, float3(113.5, 271.9, 124.6)))) * 43758.5453);
+        if (h.x > 0.6) continue;                       // algunas celdas, vacias
+        float3 v = (cell + 0.15 + 0.7 * h) * cs - o;   // la mota, respecto al ojo
+        float t = dot(v, dir);
+        if (t < 0.1 || t > hit) continue;              // detras del ojo o tapada
+        float sub = u.p16.w - v.y;                     // hondura de la mota: solo dentro del agua (con la camara a ras
+        if (sub <= 0.0) continue;                      // de la superficie, la mitad de arriba de la imagen es aire)
+        float r = t * 0.0048 * (0.6 + h.y * 0.9);      // unos pixeles a cualquier distancia
+        glow += (1.0 - smoothstep(0.3, 1.0, length(v - dir * t) / r)) * exp(-t * u.p15.w) * (0.45 + 0.55 * h.z) * smoothstep(0.0, 0.08, sub);
+    }
+    return c + (c * 0.9 + 0.05) * min(glow, 1.0);
+}
+
 float3 sceneColor(float2 uv) {
+    // bajo el agua la imagen se mece: dos ondas lentas y cruzadas que mueven la lectura unos pixeles
+    if (u.p14.x > 0.5) {
+        float t = u.p14.y;
+        uv += float2(sin(uv.y * 23.0 + t * 1.9), cos(uv.x * 17.0 + t * 1.4)) * 0.0055
+            + float2(sin(uv.y * 71.0 - t * 3.1 + uv.x * 9.0), cos(uv.x * 63.0 + t * 2.7)) * 0.0016;
+    }
     float3 c;
     float ca = u.p3.y;
     if (ca > 0.0) {
@@ -52,6 +93,7 @@ float3 sceneColor(float2 uv) {
     } else {
         c = tex0.Sample(uv).rgb;
     }
+    if (u.p14.x > 0.5) c = waterMotes(uv, c);
     // desenfoque global / profundidad de campo
     float blur = u.p1.w;
     if (u.p2.x > 0.5) {
@@ -62,6 +104,7 @@ float3 sceneColor(float2 uv) {
     int bloomMode = int(u.p1.z);
     if (bloomMode == 2) c = lerp(c, tex1.Sample(uv).rgb, u.p1.y);
     else if (bloomMode == 1) c += tex1.Sample(uv).rgb * u.p7.w / max(u.p0.x, 1e-4);
+    else if (u.p13.w > 0.0) c += tex1.Sample(uv).rgb * u.p13.w;  // destello: luego lo tinta y lo extiende el filtro
     return c;
 }
 
@@ -122,13 +165,17 @@ float3 softSat(float3 x) {
 float3 colourFilter(float2 uv, float3 c) {
     float2 o = u.p11.xy;
     float3 halo = float3(0.0);
-    float wsum = 0.0;
+    float wsum = 0.0, burn = 0.0;
     for (int k = 1; k <= 4; ++k) {
         float w = 1.25 - 0.25 * float(k);  // las copias mas lejanas pesan menos
-        halo += gradedColor(uv - o * (0.5 * float(k))) * w;  // de medio en medio pixel hasta el desplazamiento
+        float3 g = gradedColor(uv - o * (0.5 * float(k)));  // de medio en medio pixel hasta el desplazamiento
+        halo += g * w;
         wsum += w;
+        burn = max(burn, smoothstep(0.85, 1.0, luminance(g)));
     }
-    halo = lerp(c, halo / wsum, 0.6);
+    // lo quemado (los brillos del sol en el agua, recortados en blanco) apenas se corre a los pixeles de al lado: si
+    // no, con el agua clara el filtro funde el reflejo del sol en una mancha. Cada pixel conserva su propio tinte
+    halo = lerp(c, halo / wsum, 0.6 * (1.0 - 0.8 * burn));
     float3 add = halo * u.p10.rgb * u.p10.w;
     // dos sumas con saturacion intermedia, como el blend aditivo de 8 bits repetido
     c = softSat(c + add);
@@ -160,18 +207,6 @@ float4 fragmentMain([[vk::location(0)]] float2 uv, float4 fragCoord : SV_Positio
     }
     float3 c = displayColor(uv);
 
-    // contornos por discontinuidad de profundidad (complemento del cel shading)
-    if (u.p4.w > 0.5) {
-        float2 t = u.screen.zw * u.p7.y;
-        float d0 = linearDepth(tex3.Sample(uv).r);
-        float d1 = linearDepth(tex3.Sample(uv + float2(t.x, 0)).r);
-        float d2 = linearDepth(tex3.Sample(uv + float2(0, t.y)).r);
-        float d3 = linearDepth(tex3.Sample(uv - float2(t.x, 0)).r);
-        float d4 = linearDepth(tex3.Sample(uv - float2(0, t.y)).r);
-        float edge = abs(d1 + d2 + d3 + d4 - 4.0 * d0) / max(d0, 1.0);
-        c *= 1.0 - smoothstep(0.08, 0.25, edge) * step(d0, 2000.0);
-    }
-
     // Graduacion de color en espacio YCbCr (sobre R'G'B' codificado, como en video)
     if (u.p5.x > 0.5) {
         float2 k = kCoeffs();
@@ -200,23 +235,9 @@ float4 fragmentMain([[vk::location(0)]] float2 uv, float4 fragCoord : SV_Positio
     float2 v = uv - 0.5;
     c *= 1.0 - u.p3.x * smoothstep(0.2, 0.9, dot(v, v) * 2.2);
     // grano de pelicula
-    if (u.p3.z > 0.0 && u.p7.z < 0.5) {
+    if (u.p3.z > 0.0) {
         float n = frac(sin(dot(uv * u.screen.xy + u.p3.w * 61.7, float2(12.9898, 78.233))) * 43758.5453);
         c += (n - 0.5) * u.p3.z;
-    }
-    // papel: fibras y manchas estaticas fijadas a la pantalla (no parpadean)
-    if (u.p7.z > 0.5) {
-        float2 px = uv * u.screen.xy;
-        float fib = frac(sin(dot(floor(px), float2(12.9898, 78.233))) * 43758.5453);
-        float2 cell = floor(px / 9.0);
-        float2 f = frac(px / 9.0);
-        f = f * f * (3.0 - 2.0 * f);
-        float h00 = frac(sin(dot(cell, float2(127.1, 311.7))) * 43758.5453);
-        float h10 = frac(sin(dot(cell + float2(1, 0), float2(127.1, 311.7))) * 43758.5453);
-        float h01 = frac(sin(dot(cell + float2(0, 1), float2(127.1, 311.7))) * 43758.5453);
-        float h11 = frac(sin(dot(cell + float2(1, 1), float2(127.1, 311.7))) * 43758.5453);
-        float blot = lerp(lerp(h00, h10, f.x), lerp(h01, h11, f.x), f.y);
-        c *= 1.0 - 0.035 * blot - 0.03 * (fib - 0.5);
     }
     // posterizado (look retro)
     if (u.p4.y > 1.5) c = floor(c * u.p4.y + 0.5) / u.p4.y;

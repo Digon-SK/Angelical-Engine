@@ -10,6 +10,9 @@ struct PostUBO {
     vec4 p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, screen;
     mat4 reproject;  // trailsMain (shaders/post.slang)
     vec4 p12, p13;   // ICO: ganancia rgb + difusion, tinte de la difusion (composite.slang)
+    vec4 p14;        // bajo el agua (x), tiempo (y)
+    mat4 invViewProj;  // motas bajo el agua
+    vec4 p15, p16;     // camara (mod 512 m) + densidad del agua, hacia donde mira
 };
 constexpr VkFormat kHistoryFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 
@@ -71,6 +74,7 @@ void PostProcess::init(Device& device, RenderPassCache& passes, VkFormat hdrForm
     m_down = make("bloom_down.frag.spv", m_hdrPass, BlendMode::None);
     m_up = make("bloom_up.frag.spv", m_hdrLoadPass, BlendMode::Additive);
     m_bright = make("bright.frag.spv", m_hdrPass, BlendMode::None);
+    m_glare = make("glare.frag.spv", m_hdrPass, BlendMode::None);
     m_blur = make("blur.frag.spv", m_hdrPass, BlendMode::None);
     m_kawase = make("kawase.frag.spv", m_hdrPass, BlendMode::None);
     m_composite = make("composite.frag.spv", m_ldrPass, BlendMode::None);  // compatible con la pasada de salida
@@ -260,6 +264,19 @@ void PostProcess::record(VkCommandBuffer cmd, u32 frameIndex, const PostSettings
         }
     }
 
+    // --- Destello para el filtro PS2 y la imagen de ICO: lo blanco, a 1/4, con el mismo desenfoque del bloom clasico
+    const bool glare = s.glare && s.glareIntensity > 0.0f && (s.bloom == BloomMode::ColourFilter || s.bloom == BloomMode::Ico);
+    if (glare) {
+        pass(cmd, m_hdrPass, m_legacyA.fb, ext(m_legacyA), m_glare, m_setBright, vec4(inTexel, 0, 0), vec4(s.glareThreshold, 0, 0, 0));
+        vec2 t = texel(m_legacyA);
+        // un solo desenfoque corto: un halo pegado al brillo, sin fundirlo con lo de alrededor
+        for (int i = 0; i < 1; ++i) {
+            float radius = 1.0f + float(i);
+            pass(cmd, m_hdrPass, m_legacyB.fb, ext(m_legacyB), m_blur, m_setLegacyA, vec4(t.x, 0, radius, 0));
+            pass(cmd, m_hdrPass, m_legacyA.fb, ext(m_legacyA), m_blur, m_setLegacyB, vec4(0, t.y, radius, 0));
+        }
+    }
+
     // --- Desenfoque global / profundidad de campo
     if (s.blurAmount > 0.0f || s.depthOfField || (s.bloom == BloomMode::Ico && s.icoDiffusion > 0.0f)) {
         vec2 t = texel(m_blurA);
@@ -282,10 +299,10 @@ void PostProcess::record(VkCommandBuffer cmd, u32 frameIndex, const PostSettings
     u.p1 = vec4(s.brightness, s.bloomIntensity, float(int(s.bloom)), s.blurAmount);
     u.p2 = vec4(s.depthOfField ? 1.0f : 0.0f, s.dofFocusDistance, std::max(s.dofRange, 0.1f), fp.nearPlane);
     u.p3 = vec4(s.vignette, s.chromaticAberration, s.filmGrain, std::fmod(fp.time, 1000.0f));
-    u.p4 = vec4(0.0f, float(s.posterizeLevels), s.dithering ? 1.0f : 0.0f, s.outlines ? 1.0f : 0.0f);
+    u.p4 = vec4(0.0f, float(s.posterizeLevels), s.dithering ? 1.0f : 0.0f, 0.0f);
     u.p5 = vec4(s.ycbcrGrading ? 1.0f : 0.0f, float(int(s.ycbcrMatrix)), s.lumaGain, s.lumaOffset);
     u.p6 = vec4(s.chromaGain, s.cbOffset, s.crOffset, s.limitedRange ? 1.0f : 0.0f);
-    u.p7 = vec4(s.chromaSubsampling ? 1.0f : 0.0f, s.outlineThickness, s.paperGrain ? 1.0f : 0.0f, s.bloomLegacyIntensity);
+    u.p7 = vec4(s.chromaSubsampling ? 1.0f : 0.0f, 0.0f, 0.0f, s.bloomLegacyIntensity);
     u.p8 = vec4(s.mood, s.moodCool, s.moodFade, s.moodDesat);
     u.p9 = vec4(std::max(s.moodGamma, 0.1f), 0.0f, 0.0f, 0.0f);
     u.p10 = vec4(vec3(s.vcTint[0], s.vcTint[1], s.vcTint[2]) * fp.filterTint, s.vcGlow * fp.filterAmount);
@@ -294,13 +311,18 @@ void PostProcess::record(VkCommandBuffer cmd, u32 frameIndex, const PostSettings
         u.p11 = vec4(px * inTexel.x, px * inTexel.y, 0.0f, 0.0f);
     }
     u.p12 = vec4(s.icoGain[0], s.icoGain[1], s.icoGain[2], s.icoDiffusion);
-    u.p13 = vec4(s.icoTint[0], s.icoTint[1], s.icoTint[2], 0.0f);
+    u.p13 = vec4(s.icoTint[0], s.icoTint[1], s.icoTint[2], glare ? s.glareIntensity : 0.0f);
+    u.p14 = vec4(fp.underwater ? 1.0f : 0.0f, std::fmod(fp.time, 1000.0f), 0.0f, 0.0f);
+    u.invViewProj = fp.invViewProj;
+    u.p15 = vec4(fp.cameraPos, fp.waterDensity);
+    u.p16 = vec4(fp.forward, fp.waterAbove);
     u.screen = vec4(float(m_inW), float(m_inH), inTexel.x, inTexel.y);
     u.reproject = fp.reproject;
     std::memcpy(m_ubos[frameIndex].mapped, &u, sizeof(u));
     vmaFlushAllocation(m_device->allocator(), m_ubos[frameIndex].allocation, 0, sizeof(u));
 
-    VkDescriptorSet compSet = m_setComposite[s.bloom == BloomMode::Ico ? 0 : std::clamp(int(s.bloom), 0, 3)];
+    VkDescriptorSet compSet = glare ? m_setComposite[1]  // con la textura del destello
+                                    : m_setComposite[s.bloom == BloomMode::Ico ? 0 : std::clamp(int(s.bloom), 0, 3)];
     VkExtent2D outExt{m_outW, m_outH}, inExt{m_inW, m_inH};
     const vec2 outTexel(1.0f / float(m_inW), 1.0f / float(m_inH));  // la pasada final lee imagenes internas
     // 1) gradacion una vez por pixel (pc.a.w = 1: solo gradar)
@@ -343,7 +365,7 @@ void PostProcess::shutdown() {
     destroyImage(*m_device, m_black);
     for (auto& b : m_ubos) destroyBuffer(*m_device, b);
     m_pool.destroy();
-    for (VkPipeline p : {m_prefilter, m_down, m_up, m_bright, m_blur, m_kawase, m_composite, m_fxaa, m_trails, m_trailsComp})
+    for (VkPipeline p : {m_prefilter, m_down, m_up, m_bright, m_glare, m_blur, m_kawase, m_composite, m_fxaa, m_trails, m_trailsComp})
         vkDestroyPipeline(d, p, nullptr);
     vkDestroyPipelineLayout(d, m_layout, nullptr);
     vkDestroyDescriptorSetLayout(d, m_texLayout, nullptr);

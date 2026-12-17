@@ -150,7 +150,7 @@ float4 fragmentMain(SurfaceFragIn fin) : SV_Target0 {
     // bilineales + altura de la textura (transiciones irregulares, no cuadriculas). El color del
     // mapa fija el tono a gran escala y la textura aporta el detalle (cociente con su media):
     // a lo lejos el mip mas pequeno vale la media y el suelo converge al color del mapa / SLOD.
-    if (texturesOn() && frame.lighting.x != LIGHT_GRAPHIC) {
+    if (texturesOn()) {
         const float groundTile = 5.0, rockTile = 9.0;
         float2 guv = world.xz / groundTile;
         float3 ground;
@@ -318,36 +318,6 @@ float4 fragmentMain(SurfaceFragIn fin) : SV_Target0 {
         }
     }
 
-    if (frame.lighting.x == LIGHT_GRAPHIC) {
-        // Fondo pintado: manchas grandes de color plano (bordes limpios) en vez de ruido
-        // continuo, roca lavanda, arena calida y un salpicado de spray fino encima.
-        float big = tnoise2(world.xz * 0.012) * 0.65 + tnoise2(world.xz * 0.045) * 0.35;
-        float aa = 0.012;
-        float p1 = smoothstep(0.42 - aa, 0.42 + aa, big), p2 = smoothstep(0.60 - aa, 0.60 + aa, big);
-        float3 moss = float3(0.50, 0.68, 0.38), yellow = float3(0.70, 0.74, 0.40), teal = float3(0.34, 0.56, 0.44);
-        float3 g = lerp(lerp(teal, moss, p1), yellow, p2);
-        g = lerp(g, teal, smoothstep(0.6, 0.85, moist) * 0.4);  // zonas humedas mas frias
-        float3 r = lerp(float3(0.47, 0.43, 0.55), float3(0.62, 0.57, 0.66), step(0.5, tnoise2(world.xz * 0.08 + world.y * 0.05)));
-        float3 sd = float3(0.90, 0.80, 0.62), sn = float3(0.96, 0.95, 0.99);
-        // fronteras de material tambien limpias (cortes, no degradados)
-        float rk = smoothstep(0.45, 0.55, rock), sw = smoothstep(0.45, 0.55, snow), sa = smoothstep(0.4, 0.5, sand);
-        if (hasMap) {
-            // el color del bioma manda; las manchas planas solo lo modulan
-            g = mapCol * lerp(0.9, 1.1, p1) * lerp(1.0, 1.06, p2);
-            if (biome == 6 || biome == 20) r = lerp(float3(0.24, 0.20, 0.26), float3(0.34, 0.29, 0.36), step(0.5, n3));
-            else if (biome == 13) r = float3(0.86, 0.84, 0.80);
-        }
-        float3 c = lerp(lerp(lerp(g, sd, sa), r, rk), sn, sw);
-        // spray: motas claras y oscuras que se desvanecen con la distancia
-        float near = saturate(1.0 - vin.viewDepth / 70.0);
-        // dos capas finas con densidades no multiplos (sin rejilla visible) y cobertura baja que
-        // varia en manchas: unas zonas salpicadas y otras limpias, como un spray a mano
-        float splat = tnoise2(world.xz * 0.15);
-        float lightDots = sprayDots(world + float3(0.37, 0.0, 0.11), float3(0, 1, 0), 0.06 * smoothstep(0.35, 0.7, splat), 23.0);
-        float darkDots = sprayDots(world, float3(0, 1, 0), 0.07 * smoothstep(0.45, 0.8, 1.0 - splat) + 0.02, 17.0);
-        c *= 1.0 + near * (lightDots * 0.18 - darkDots * 0.22);
-        albedo = pow(c, float3(2.2));
-    }
     float roughness = grass * 0.92 + rock * 0.7 + snow * 0.4 + sand * 0.95;
 
     // rios lejanos: fuera de la rejilla de agua de los rios (water.slang, modo 3) el fondo del cauce se
