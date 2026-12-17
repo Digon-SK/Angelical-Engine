@@ -129,6 +129,10 @@ struct RenderSettings {
     // terreno, cada lectura se funde con el color medio de su capa (sus ultimos mips) y a 1,6 veces
     // ya no se lee. Las manchas de bioma, variantes, roca y mugre se mantienen. 0 = siempre leer.
     float terrainFarTexels = 2.5f;
+    // Cache del suelo de biomas (GroundCache): texeles por lado de cada nivel (potencia de 2). 2048
+    // da el detalle de las texturas en pantalla; 1024 gasta la cuarta parte de memoria y se ve algo
+    // mas blando de cerca. Se lee al arrancar.
+    int groundCacheRes = 2048;
 
     // Rendimiento
     bool vsync = false;

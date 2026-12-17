@@ -43,6 +43,8 @@ hz_shader(terrain.slang     fragmentMain fragment terrain_emul_solid.frag.spv DE
 # Terreno lejano (nodos enteros donde las texturas ya valen su media): sin muestreo, menos registros
 hz_shader(terrain.slang     fragmentMain fragment terrain_far.frag.spv DEFINES TERRAIN_SOLID=1 TERRAIN_FAR=1)
 hz_shader(terrain.slang     fragmentMain fragment terrain_emul_far.frag.spv DEFINES VERTEX_EMULATION=1 TERRAIN_SOLID=1 TERRAIN_FAR=1)
+# Horneado de la cache del suelo de biomas (engine/render/GroundCache.cpp)
+hz_shader(terrain.slang     groundBakeMain fragment ground_bake.frag.spv DEFINES GROUND_BAKE=1)
 hz_shader(mesh.slang        vertexMain   vertex   mesh.vert.spv)
 hz_shader(mesh.slang        vertexMain   vertex   mesh_shadow.vert.spv DEFINES SHADOW_PASS=1)
 hz_shader(mesh.slang        fragmentMain fragment mesh_shadow.frag.spv DEFINES SHADOW_PASS=1)

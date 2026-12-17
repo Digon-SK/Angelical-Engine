@@ -52,7 +52,7 @@ engine/
   render/    Renderer, PostProcess, RenderSettings, Camera,
              MeshLibrary (mallas optimizadas con meshoptimizer), MeshBuilder (geometría low-poly
              procedural), MatFX (efectos de material), PrelightShadows (sombras horneadas por hora),
-             VolumetricClouds, TextureFile (KTX2 con libktx), UiRenderer (HUD con fuente 5x7)
+             GroundCache (suelo de biomas horneado alrededor de la cámara), VolumetricClouds, TextureFile (KTX2 con libktx), UiRenderer (HUD con fuente 5x7)
   world/     Noise, TerrainGenerator, TerrainSystem (LOD), WorldMap (mapa horneado), Rivers,
              Landmarks, FoliageSystem (vegetación en streaming por celdas, LOD, viento, colisión),
              DayNightCycle, TimeCycle (timecyc en JSON con glaze)
@@ -113,9 +113,28 @@ Medidas tomadas:
   - Los nodos enteros más allá de esa distancia usan la variante `terrain_*_far`. En ella la media
     es una constante, así que el compilador quita el muestreo y el shader necesita menos registros.
   - Las manchas de bioma, las variantes, la nieve y la mugre siguen igual.
+- **Caché del suelo de biomas** (`engine/render/GroundCache`, `render.ground_cache_res`, 2048):
+  - El suelo (hasta 4 biomas mezclados, variantes por manchas, mosaico estocástico) solo depende de
+    la posición (x, z) en el mapa. En vez de calcularlo en cada píxel (~20 lecturas), se hornea en
+    un *clipmap* centrado en la cámara y el terreno lo lee con 1-2 muestras.
+  - Cada nivel tiene 2048×2048 téxeles y cubre el doble que el anterior, hasta la distancia de
+    visión. El nivel 0 tiene medio téxel de las texturas de superficie (39 mm con las de 64 px).
+    Con las texturas de 64 px son 10 niveles y 160 MB de VRAM.
+  - Direccionamiento toroidal: al moverse la cámara solo se hornean las franjas que entran
+    (~0,01 ms por frame caminando). Al empezar o tras un salto se hornea todo (~11 ms, una vez).
+  - El horneado usa la misma función que antes iba en el píxel (`biomeGround` en `terrain.slang`).
+    Las derivadas de pantalla valen el téxel del nivel, así que los mips y el mosaico estocástico
+    eligen el detalle de ese nivel. La arena de la orilla, la máscara de Edo, la roca, la nieve y
+    la mugre se siguen calculando en el píxel.
+  - El shader del terreno baja de 126 a 80 VGPR.
+- **Culling en memoria de la CPU:** las listas de dibujo del terreno se ordenan en memoria normal y
+  se copian de una vez al buffer indirecto. Con Smart Access Memory ese buffer está en VRAM, y leerlo
+  desde la CPU costaba ~1,9 ms por frame.
+- **Reflejo del agua como la vista principal:** sus nodos de terreno también se ordenan de cerca a
+  lejos y usan las variantes sólida (early-Z) y lejana.
 - **Estadísticas de shaders:** `HZ_SHADER_STATS=1`, en GPUs AMD, activa `VK_AMD_shader_info` y
   escribe en el registro los VGPR, SGPR, LDS y scratch de cada pipeline de escena. El terreno usa
-  unos 125 VGPR de 256, las mallas 72, el agua 112 y el cielo 95. Con `HZ_GPU_PROF=1`, además, cada
+  80 VGPR de 256, las mallas 72, el agua 112 y el cielo 95. Con `HZ_GPU_PROF=1`, además, cada
   2 s salen los triángulos e instancias de mallas sólidas y con tarjetas. Si se añade
   `HZ_MESH_STATS=1`, también salen las mallas que más triángulos ponen.
 - **Probado y descartado: VRS.** El driver de AMD en Windows anuncia
@@ -131,13 +150,27 @@ corren con las variantes sólidas y el orden de nodos:
 | Bosque (`HZ_GEO_VIEW=138.47,35.53,138.46,35.531,2,18`) | 3,90 ms | 3,40 ms (~295 FPS) | 1,44 → 1,20 | 1,74 → 1,43 | 0,30 |
 | Callejón (`HZ_EDO_VIEW=240,31,190,30,1.7,14`) | 4,01 ms | 3,19 ms (~315 FPS) | 1,77 → 1,49 | 0,78 → 0,67 | 0,29 |
 
-- El objetivo de 2,5 ms (400 FPS) aún no se alcanza en estas dos vistas.
-- Lo que queda en el terreno es el sombreado del suelo cercano, la mezcla de capas de textura.
+- El objetivo de 2,5 ms (400 FPS) aún no se alcanzaba en estas dos vistas.
+- Lo que quedaba en el terreno era el sombreado del suelo cercano, la mezcla de capas de textura (lo
+  resuelve la caché del suelo, más arriba).
 - En el follaje queda la superficie que cubren las tarjetas, no los triángulos:
   - las tarjetas a más de 60 m cuestan ~0,5 ms;
   - quitar la mitad de las tarjetas del LOD1, o adelantar el LOD1 a 100 m, solo ahorra 0,1 ms.
 - Con otro juego usando la GPU a la vez, las pasadas largas se inflan mucho. Se compara siempre con
   medidas alternadas.
+
+Caché del suelo, culling en memoria de la CPU y reflejo con early-Z (RX 6600, ventana de 1600×900,
+11:00 con el reloj parado, FPS medios con la cámara quieta; "antes" es el motor sin estos cambios):
+
+| Vista | Antes | Ahora | Terreno (ms) |
+|---|---|---|---|
+| Inicio del juego (santuario, detrás del jugador) | ~220 FPS | ~410 FPS | 3,15 → 1,23 |
+| Bosque (`HZ_GEO_VIEW=138.47,35.53,138.46,35.531,2,18`) | ~280 FPS | ~420-440 FPS | 1,88 → 1,07 |
+| Monte (`HZ_GEO_VIEW=138.60,35.30,138.73,35.36,220`) | ~440 FPS | ~566 FPS | 0,92 → 0,51 |
+| Callejón (`HZ_EDO_VIEW=240,31,190,30,1.7,14`) | ~420 FPS | ~520-530 FPS | 0,42 → 0,21 |
+
+Las capturas con el reloj parado coinciden con las de antes (menos del 0,1 % de los píxeles cambian
+más de 2/255, salvo el callejón, con un 1 %).
 
 La resolución interna por defecto es el 100 % de la ventana (`render_scale`). `internal_height = 448`
 fija las 448 líneas de la consola.

@@ -97,6 +97,139 @@ void lodDither() {
 #endif
 }
 
+// Suelo de biomas en el punto xz del mapa: una textura por bioma, mezclada entre los 4 texeles
+// vecinos del mapa con pesos bilineales + altura de la textura (transiciones irregulares, no
+// cuadriculas). El color del mapa fija el tono a gran escala y la textura aporta el detalle
+// (cociente con su media). Solo depende de (x, z): no se calcula por pixel, se hornea en la cache
+// del suelo (GroundCache, groundBakeMain) y el terreno la lee (groundCacheSample).
+float3 biomeGround(float2 xz, out float groundH) {
+    const float groundTile = 5.0;
+    const float2 guv = xz / groundTile;
+    const float3 mapCol = mapColorTex.SampleLevel(mapUV(xz), 0.0).rgb;
+    const int biome = mapBiome(xz);
+    const float n2 = tnoise2(xz * 0.02);
+    // posicion con jitter (rompe la rejilla de 18 m del mapa de biomas)
+    float2 jp = xz + (float2(tnoise2(xz * 0.031), tnoise2(xz * 0.031 + 17.3)) - 0.5) * 34.0;
+    int2 sz = texSize(mapColorTex);
+    float2 tc = mapUV(jp) * float2(sz) - 0.5;
+    int2 t0 = int2(floor(tc));
+    float2 f = tc - float2(t0);
+    int ids[4];
+    float wts[4] = {(1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y};
+    for (int i = 0; i < 4; ++i) {
+        int2 t = clamp(t0 + int2(i & 1, i >> 1), int2(0), sz - 1);
+        ids[i] = int(mapColorTex.Load(int3(t, 0)).a * 255.0 + 0.5);
+    }
+    // fusiona biomas repetidos (lo normal: 1 sola muestra de textura)
+    for (int i = 1; i < 4; ++i)
+        for (int j = 0; j < i; ++j)
+            if (ids[j] == ids[i] && wts[i] > 0.0) { wts[j] += wts[i]; wts[i] = 0.0; }
+    float4 smp[4];
+    float3 own[4];
+    float best = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        smp[i] = float4(0.0);
+        own[i] = float3(0.0);
+        if (wts[i] <= 0.0) continue;
+        int layer = biomeGroundLayer(ids[i]);
+        float3 mean;
+        float4 c = surfaceVaried(guv, xz, layer, mean);  // manchas de variantes por el mundo
+        // La variante aporta su dibujo (detalle relativo a su media), algo de brillo (+-20 %)
+        // y un 30 % de su tono, sobre la media de la capa base: manchas que se leen sin
+        // romper la paleta del bioma (el musgo no vuelve fosforito el suelo del bosque)
+        {
+            const float3 L = float3(0.2126, 0.7152, 0.0722);
+            float3 mb = max(surfaceMean(layer), float3(0.02));
+            mean = max(mean, float3(0.02));
+            float lv = dot(mean, L), lb = dot(mb, L);
+            float3 hue = clamp(lerp(float3(1.0), (mean / lv) / (mb / lb), 0.3), float3(0.8), float3(1.25));
+            c.rgb = mb * (c.rgb / mean) * clamp(lv / lb, 0.8, 1.2) * hue;
+            mean = mb;
+        }
+        // detalle suavizado (cociente con la media) + color propio de la textura
+        smp[i] = float4(lerp(float3(1.0), c.rgb / mean, 0.9), c.a);
+        own[i] = c.rgb;
+        wts[i] = wts[i] + c.a * 0.45;
+        best = max(best, wts[i]);
+    }
+    float3 acc = float3(0.0), accOwn = float3(0.0);
+    float wsum = 0.0, hsum = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        float w = max(wts[i] - (best - 0.22), 0.0);
+        acc += smp[i].rgb * w;
+        accOwn += own[i] * w;
+        hsum += smp[i].a * w;
+        wsum += w;
+    }
+    float3 detail = clamp(acc / max(wsum, 1e-4), float3(0.0), float3(2.6));
+    groundH = hsum / max(wsum, 1e-4);
+    float3 base = pow(mapCol, float3(2.2)) * (0.9 + 0.2 * n2);
+    // 60 % tono del mapa (bioma, flores, azufre) con detalle + 40 % color propio de la
+    // textura igualado en luminancia: suelo "fotografico" y menos saturado, como en la epoca
+    float3 ownC = accOwn / max(wsum, 1e-4);
+    float lb = dot(base, float3(0.2126, 0.7152, 0.0722));
+    float lm = max(dot(surfaceTex.SampleLevel(float3(0.5, 0.5, float(biomeGroundLayer(biome))), 16.0).rgb, float3(0.2126, 0.7152, 0.0722)), 1e-3);
+    // Las texturas del terreno llevan su paleta pintada (docs/guia_texturas.md): mandan en
+    // el tono (70 %) y el mapa aporta el brillo a gran escala (acotado) y un 30 % de matiz
+    return lerp(base * detail, ownC * clamp(lb / lm, 0.7, 1.35), 0.7);
+}
+
+#ifdef GROUND_BAKE
+// Horneado de la cache del suelo (GroundCache.cpp): un texel por pixel. Las derivadas de pantalla
+// valen aqui el texel del nivel, asi que el mosaico estocastico y los mips de las texturas eligen
+// el detalle que corresponde a ese nivel (los niveles gruesos convergen solos a las medias).
+struct GroundBakePush {
+    float4 rect;   // xy = esquina del primer texel relativa a la camara (m), zw = ese texel en la textura
+    float4 texel;  // x = metros por texel del nivel
+};
+[[vk::push_constant]] ConstantBuffer<GroundBakePush> bake;
+
+[shader("fragment")]
+float4 groundBakeMain(float4 pos : SV_Position) : SV_Target0 {
+    // (relativo a la camara y luego + camara: la misma precision que world en el terreno)
+    float2 rel = bake.rect.xy + (pos.xy - bake.rect.zw) * bake.texel.x;
+    float2 xz = rel + frame.cameraWorld.xz;
+    float h;
+    float3 g = biomeGround(xz, h);
+    return float4(g, h);
+}
+#else
+// Lectura de la cache del suelo: el nivel sale del tamano del pixel en el suelo (como el mip de una
+// textura, con anisotropia 2 como el muestreador de superficie) y de la distancia, porque cada
+// nivel solo cubre un cuadrado alrededor de la camara; se funden dos niveles (sin saltos).
+[[vk::binding(18, 0)]] Sampler2DArray groundCacheTex;
+float2 groundCacheOffset(int L) {
+    float4 o = frame.groundCacheOff[L >> 1];
+    return (L & 1) != 0 ? o.zw : o.xy;
+}
+float4 groundCacheSample(float2 rel) {
+#ifdef HZ_FRAGMENT
+    const float2 dx = ddx(rel), dy = ddy(rel);
+#else
+    const float2 dx = float2(0.0), dy = float2(0.0);
+#endif
+    const float la = dot(dx, dx), lb = dot(dy, dy);
+    const float fp = sqrt(max(min(la, lb), max(la, lb) * 0.25));
+    const float lodF = log2(max(fp * frame.groundCache.w, 1e-8));
+    // cobertura: el nivel a cubre hasta 2^a semilados del nivel 0; en su ultimo 20 % se funde con a + 1
+    const float x = max(abs(rel.x), abs(rel.y)) * frame.groundCache.z;
+    const float a = max(ceil(log2(max(x, 1e-8))), 0.0);
+    const float lodC = a + saturate((x * exp2(-a) - 0.8) * 5.0);
+    const float maxL = frame.groundCache.y - 1.0;
+    const float lod = clamp(max(lodF, lodC), 0.0, maxL);
+    const float L0 = floor(lod), t = lod - L0;
+    float s = frame.groundCache.x * exp2(-L0);
+    float4 c = groundCacheTex.SampleGrad(float3(groundCacheOffset(int(L0)) + rel * s, L0), dx * s, dy * s);
+    if (t > 0.0) {
+        s *= 0.5;
+        float4 c1 = groundCacheTex.SampleGrad(float3(groundCacheOffset(int(L0) + 1) + rel * s, L0 + 1.0), dx * s, dy * s);
+        c = lerp(c, c1, t);
+    }
+    return c;
+}
+#endif
+
+#ifndef GROUND_BAKE
 [shader("fragment")]
 float4 fragmentMain(SurfaceFragIn fin) : SV_Target0 {
     loadVaryings(fin);
@@ -157,70 +290,12 @@ float4 fragmentMain(SurfaceFragIn fin) : SV_Target0 {
         float groundH;
         int rockLayer = TEX_ROCK;
         if (hasMap) {
-            // posicion con jitter (rompe la rejilla de 18 m del mapa de biomas)
-            float2 jp = world.xz + (float2(tnoise2(world.xz * 0.031), tnoise2(world.xz * 0.031 + 17.3)) - 0.5) * 34.0;
-            int2 sz = texSize(mapColorTex);
-            float2 tc = mapUV(jp) * float2(sz) - 0.5;
-            int2 t0 = int2(floor(tc));
-            float2 f = tc - float2(t0);
-            int ids[4];
-            float wts[4] = {(1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y};
-            for (int i = 0; i < 4; ++i) {
-                int2 t = clamp(t0 + int2(i & 1, i >> 1), int2(0), sz - 1);
-                ids[i] = int(mapColorTex.Load(int3(t, 0)).a * 255.0 + 0.5);
+            // suelo de biomas: horneado alrededor de la camara (GroundCache, ver biomeGround)
+            {
+                float4 gc = groundCacheSample(vin.relPos.xz);
+                ground = gc.rgb;
+                groundH = gc.a;
             }
-            // fusiona biomas repetidos (lo normal: 1 sola muestra de textura)
-            for (int i = 1; i < 4; ++i)
-                for (int j = 0; j < i; ++j)
-                    if (ids[j] == ids[i] && wts[i] > 0.0) { wts[j] += wts[i]; wts[i] = 0.0; }
-            float4 smp[4];
-            float3 own[4];
-            float best = 0.0;
-            for (int i = 0; i < 4; ++i) {
-                smp[i] = float4(0.0);
-                own[i] = float3(0.0);
-                if (wts[i] <= 0.0) continue;
-                int layer = biomeGroundLayer(ids[i]);
-                float3 mean;
-                float4 c = surfaceVaried(guv, world.xz, layer, mean);  // manchas de variantes por el mundo
-                // La variante aporta su dibujo (detalle relativo a su media), algo de brillo (+-20 %)
-                // y un 30 % de su tono, sobre la media de la capa base: manchas que se leen sin
-                // romper la paleta del bioma (el musgo no vuelve fosforito el suelo del bosque)
-                {
-                    const float3 L = float3(0.2126, 0.7152, 0.0722);
-                    float3 mb = max(surfaceMean(layer), float3(0.02));
-                    mean = max(mean, float3(0.02));
-                    float lv = dot(mean, L), lb = dot(mb, L);
-                    float3 hue = clamp(lerp(float3(1.0), (mean / lv) / (mb / lb), 0.3), float3(0.8), float3(1.25));
-                    c.rgb = mb * (c.rgb / mean) * clamp(lv / lb, 0.8, 1.2) * hue;
-                    mean = mb;
-                }
-                // detalle suavizado (cociente con la media) + color propio de la textura
-                smp[i] = float4(lerp(float3(1.0), c.rgb / mean, 0.9), c.a);
-                own[i] = c.rgb;
-                wts[i] = wts[i] + c.a * 0.45;
-                best = max(best, wts[i]);
-            }
-            float3 acc = float3(0.0), accOwn = float3(0.0);
-            float wsum = 0.0, hsum = 0.0;
-            for (int i = 0; i < 4; ++i) {
-                float w = max(wts[i] - (best - 0.22), 0.0);
-                acc += smp[i].rgb * w;
-                accOwn += own[i] * w;
-                hsum += smp[i].a * w;
-                wsum += w;
-            }
-            float3 detail = clamp(acc / max(wsum, 1e-4), float3(0.0), float3(2.6));
-            groundH = hsum / max(wsum, 1e-4);
-            float3 base = pow(mapCol, float3(2.2)) * (0.9 + 0.2 * n2);
-            // 60 % tono del mapa (bioma, flores, azufre) con detalle + 40 % color propio de la
-            // textura igualado en luminancia: suelo "fotografico" y menos saturado, como en la epoca
-            float3 ownC = accOwn / max(wsum, 1e-4);
-            float lb = dot(base, float3(0.2126, 0.7152, 0.0722));
-            float lm = max(dot(surfaceTex.SampleLevel(float3(0.5, 0.5, float(biomeGroundLayer(biome))), 16.0).rgb, float3(0.2126, 0.7152, 0.0722)), 1e-3);
-            // Las texturas del terreno llevan su paleta pintada (docs/guia_texturas.md): mandan en
-            // el tono (70 %) y el mapa aporta el brillo a gran escala (acotado) y un 30 % de matiz
-            ground = lerp(base * detail, ownC * clamp(lb / lm, 0.7, 1.35), 0.7);
             // orilla del mar: arena (coralina en el sur subtropical)
             float sea = 1.0 - smoothstep(1.2, 4.0, world.y);
             if (sea > 0.0 && biome != 9 && biome != 14) {
@@ -342,3 +417,4 @@ float4 fragmentMain(SurfaceFragIn fin) : SV_Target0 {
     // sin HDR: exposicion al escribir en la escena de 8 bits (common.slang: toSceneTarget)
     return toSceneTarget(float4(shadeSurface(albedo, roughness, float3(0.0)), 1.0));
 }
+#endif

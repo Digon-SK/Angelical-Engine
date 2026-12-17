@@ -51,6 +51,8 @@ struct FrameUBO {
     float4 waterTint;       //   rgb multiplica lo que se ve a traves
     float4 waterReflect;    //   rgb multiplica el reflejo
     float4 reflectInfo;     // reflejo plano del agua: x = 1 en la pasada del reflejo (recorta lo de debajo), y = nivel del plano, z = 1 si hay imagen de reflejo
+    float4 groundCache;     // cache del suelo (GroundCache.h): x = 1 / lado del nivel 0 (m), y = niveles, z = 1 / semilado cubierto del nivel 0, w = 1 / texel del nivel 0
+    float4 groundCacheOff[8];  // uv de la camara en cada nivel: xy nivel 2k, zw nivel 2k + 1
 };
 [[vk::binding(0, 0)]] ConstantBuffer<FrameUBO> frame;
 

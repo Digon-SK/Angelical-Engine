@@ -10,6 +10,7 @@
 #include "core/Timer.h"
 #include "platform/Window.h"
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <fstream>
 
@@ -82,6 +83,7 @@ bool Renderer::init(Window& window, RenderSettings& settings, std::shared_ptr<co
                            .add(15, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)  // columnas de agua (WaterSim)
                            .add(16, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT) // escena sin agua (refraccion)
                            .add(17, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT) // su profundidad
+                           .add(18, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT) // cache del suelo (GroundCache)
                            .build(m_device);
     m_sceneLayout = createPipelineLayout(m_device, {m_sceneSetLayout}, sizeof(mat4), VK_SHADER_STAGE_VERTEX_BIT);
     m_scenePool.init(m_device, 8);  // por frame en vuelo: el conjunto de la escena y el del reflejo
@@ -141,6 +143,7 @@ bool Renderer::init(Window& window, RenderSettings& settings, std::shared_ptr<co
     m_post.init(m_device, m_passes, caps.hdrFormat, m_swapchain.format(), u32(m_frames.size()), m_pipelineCache);
     m_volClouds.init(m_device, m_passes, caps.hdrFormat, m_sceneSetLayout, m_pipelineCache);
     m_ui.init(m_device, m_post.outputRenderPass(), u32(m_frames.size()), m_pipelineCache);
+    createGroundCache();
 
     createShadowMaps();
     createSceneTargets();
@@ -412,6 +415,7 @@ void Renderer::createShadowMaps() {
             .image(12, m_groundMask.view, m_mapSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
             .image(13, m_noiseTex.view, m_noiseSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
             .buffer(15, f.water.buffer, 0, VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+            .image(18, m_groundCache.texture().view, m_groundCache.sampler(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
             .update(m_device, f.set);
         // la pasada del reflejo: lo mismo con su propio FrameUBO; en el hueco del reflejo, el ruido (no se lee)
         DescriptorWriter()
@@ -433,6 +437,7 @@ void Renderer::createShadowMaps() {
             .buffer(15, f.water.buffer, 0, VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
             .image(16, m_noiseTex.view, m_noiseSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
             .image(17, m_noiseTex.view, m_noiseSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            .image(18, m_groundCache.texture().view, m_groundCache.sampler(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
             .update(m_device, f.reflSet);
     }
     writeReflectionDescriptors();
@@ -569,8 +574,27 @@ void Renderer::recreateSwapchain() {
     m_swapchainDirty = false;
 }
 
+// Cache del suelo de biomas (GroundCache.h): el texel del nivel 0 es la mitad del de las texturas de
+// superficie (baldosa de 5 m): de cerca las texturas se ven ampliadas y con 2 texeles de cache por texel
+// la mezcla estocastica no se emborrona. Los niveles llegan a la distancia de vision (la niebla cierra antes).
+void Renderer::createGroundCache() {
+    const u32 res = std::bit_floor(u32(std::max(256, m_settings->groundCacheRes)));
+    const float texel0 = 5.0f / float(2u * std::max(1u, m_surfaceTex.extent.width));
+    m_groundCache.init(m_device, m_passes, m_sceneSetLayout, res, texel0, m_settings->viewDistance, m_settings->textureAnisotropy);
+}
+
 void Renderer::applySettings() {
     vkDeviceWaitIdle(m_device.handle());
+    if (m_settings->viewDistance > m_groundCache.reach()) {  // mas niveles
+        m_groundCache.shutdown();
+        createGroundCache();
+        m_groundCache.createPipeline(m_pipelineCache);
+        for (FrameData& f : m_frames)
+            for (VkDescriptorSet set : {f.set, f.reflSet})
+                DescriptorWriter()
+                    .image(18, m_groundCache.texture().view, m_groundCache.sampler(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                    .update(m_device, set);
+    }
     int wantRes = m_settings->shadows && m_settings->shadowMaps ? m_settings->shadowResolution : 16;
     if (wantRes != m_shadowRes) {
         destroyShadowMaps();
@@ -720,6 +744,7 @@ void Renderer::createPipelines() {
     for (auto s : {terrainVs, terrainFs, terrainShadowVs, meshVs, meshFs, meshShadowVs, meshShadowFs, fullVs, skyFs, waterVs, waterFs,
                    cloudVs, cloudFs})
         vkDestroyShaderModule(m_device.handle(), s, nullptr);
+    m_groundCache.createPipeline(m_pipelineCache);
 }
 
 // HZ_SHADER_STATS=1 en GPUs AMD: registros, memoria de intercambio y ocupacion de los shaders de
@@ -748,6 +773,7 @@ void Renderer::destroyPipelines() {
                          m_skyPipe, m_cloudPipe, m_waterPipe, m_waterFxPipe, m_meshEdgePipe, m_meshEmulEdgePipe, m_terrainSolidPipe,
                          m_terrainEmulSolidPipe, m_meshSolidPipe, m_meshEmulSolidPipe, m_terrainFarPipe, m_terrainEmulFarPipe})
         if (p) vkDestroyPipeline(m_device.handle(), p, nullptr);
+    m_groundCache.destroyPipeline();
 }
 
 // ---------------------------------------------------------------------------
@@ -953,6 +979,9 @@ void Renderer::updateFrameData(FrameData& f, const Camera& camIn, const SkyState
         u.calmWater = m_calmWater;
         u.worldMap2.z = (m_surfaceLayers > 1 && m_settings->textures) ? 1.0f : 0.0f;
         u.worldMap2.w = m_surfaceLayers > 1 ? 1.0f : 0.0f;  // tarjetas: el alpha test va siempre
+        // cache del suelo: solo con mapa y texturas (sin ellas se vacia y al volver se hornea entera)
+        if (u.worldMap2.z > 0.5f && u.worldMap2.y > 0.5f) m_groundCache.prepare(cam.position, u.groundCache, u.groundCacheOff);
+        else m_groundCache.invalidate();
     }
     {
         // Cielo pintado (cielos de N64/PS2): lo da el timecyc o la paleta por elevacion del sol
@@ -1203,7 +1232,7 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
     m_cpuAccum[1] += cpuLap();
     VK_CHECK(vkResetFences(m_device.handle(), 1, &f.fence));
     // perfil de GPU: lee las marcas del fotograma que uso este FrameData (ya terminado)
-    static const char* kMarkNames[kGpuMarks] = {"inicio", "sombras", "reflejo", "solidos", "terreno", "follaje", "cielo", "agua", "bordes", "nubes", "post"};
+    static const char* kMarkNames[kGpuMarks] = {"inicio", "suelo", "sombras", "reflejo", "solidos", "terreno", "follaje", "cielo", "agua", "bordes", "nubes", "post"};
     if (m_gpuProf && f.timestampCount > 1) {
         u64 ts[kGpuMarks] = {};
         if (vkGetQueryPoolResults(m_device.handle(), f.timestamps, 0, f.timestampCount, sizeof(ts), ts, sizeof(u64), VK_QUERY_RESULT_64_BIT) ==
@@ -1352,6 +1381,9 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
             drawCalls++;
         }
     };
+    // suelo de biomas que entra en la cache (franjas nuevas al moverse; todo al empezar o tras un salto)
+    m_groundCache.record(cmd, f.set);
+    stamp();  // suelo
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_sceneLayout, 0, 1, &f.set, 0, nullptr);
 
     // --- Sombras (una pasada de profundidad por cascada)
@@ -1723,6 +1755,7 @@ void Renderer::shutdown() {
     savePipelineCache();
     m_terrain.shutdown();
     m_prelight.shutdown();
+    m_groundCache.shutdown();
     m_meshes.shutdown();
     m_ui.shutdown();
     m_post.shutdown();
