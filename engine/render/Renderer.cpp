@@ -1053,9 +1053,13 @@ void Renderer::updateFrameData(FrameData& f, const Camera& camIn, const SkyState
     drawCounts.assign(frusta.size(), 0);
     auto* cmds = static_cast<VkDrawIndexedIndirectCommand*>(f.indirect.mapped);
     const dvec3 camPos = cam.position;
+    if (m_cullScratch.size() < frusta.size()) m_cullScratch.resize(frusta.size());
     JobSystem::get().parallelFor(u32(frusta.size()), 1, [&](u32 begin, u32 end) {
         for (u32 v = begin; v < end; ++v) {
-            VkDrawIndexedIndirectCommand* out = cmds + size_t(v) * maxNodes;
+            // se escribe y ordena en memoria de la CPU; al buffer mapeado solo va una copia secuencial
+            std::vector<VkDrawIndexedIndirectCommand>& scratch = m_cullScratch[v];
+            scratch.resize(nodeCount);
+            VkDrawIndexedIndirectCommand* out = scratch.data();
             u32 count = 0;
             const Frustum& fr = frusta[v];
             for (u32 i = 0; i < nodeCount; ++i) {
@@ -1068,7 +1072,9 @@ void Renderer::updateFrameData(FrameData& f, const Camera& camIn, const SkyState
                 out[count++] = {nd.indexCount, 1, nd.slot * kTerrainMaxIndices, i32(nd.slot * kTerrainVertsPerNode), i};
             }
             drawCounts[v] = count;
-            if (v == 0) {
+            // la vista principal y la del reflejo del agua se ordenan igual (las sombras no lo necesitan)
+            const bool reflView = m_reflOn && v + 1 == u32(frusta.size()) && v > 0;
+            if (v == 0 || reflView) {
                 // Vista principal: primero los nodos sin fundido de LOD, de cerca a lejos (la prueba
                 // de profundidad temprana descarta el suelo tapado por lomas); despues los que estan
                 // enteros mas alla del detalle lejano (variante sin muestreo) y al final los que se
@@ -1093,9 +1099,15 @@ void Renderer::updateFrameData(FrameData& f, const Camera& camIn, const SkyState
                 while (n0 < count && cls(nodes[out[n0].firstInstance]) == 0) ++n0;
                 u32 n1 = n0;
                 while (n1 < count && cls(nodes[out[n1].firstInstance]) == 1) ++n1;
-                m_terrainFarFirst = n0;
-                m_terrainSolidCount = n1;
+                if (v == 0) {
+                    m_terrainFarFirst = n0;
+                    m_terrainSolidCount = n1;
+                } else {
+                    m_reflFarFirst = n0;
+                    m_reflSolidCount = n1;
+                }
             }
+            if (count > 0) std::memcpy(cmds + size_t(v) * maxNodes, out, sizeof(VkDrawIndexedIndirectCommand) * count);
         }
     });
     vmaFlushAllocation(m_device.allocator(), f.nodes.allocation, 0, VK_WHOLE_SIZE);
@@ -1299,6 +1311,30 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
         vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &off);
         vkCmdBindIndexBuffer(cmd, m_terrain.indexBuffer(), 0, VK_INDEX_TYPE_UINT16);
     };
+    // Lista de la vista v ya ordenada (updateFrameData): [0, farFirst) cercanos sin 'discard' (prueba de
+    // profundidad temprana), [farFirst, solid) enteros mas alla del detalle lejano (variante sin muestreo)
+    // y el resto en fundido de LOD (variante con tramado). Sin variantes solidas, todo con 'dither'.
+    auto drawTerrainSorted = [&](u32 v, u32 solidCount, u32 farFirstIn, bool emulMode, VkPipeline dither) {
+        const VkPipeline solidPipe = emulMode ? m_terrainEmulSolidPipe : m_terrainSolidPipe;
+        if (!solidPipe) {
+            bindTerrain(dither);
+            drawTerrainView(v);
+            return;
+        }
+        const u32 solid = std::min(solidCount, drawCounts[v]);
+        const u32 farFirst = std::min(farFirstIn, solid);
+        const VkPipeline farPipe = emulMode ? m_terrainEmulFarPipe : m_terrainFarPipe;
+        bindTerrain(solidPipe);
+        drawTerrainRange(v, 0, farPipe ? farFirst : solid);
+        if (farPipe && farFirst < solid) {
+            bindTerrain(farPipe);
+            drawTerrainRange(v, farFirst, solid - farFirst);
+        }
+        if (solid < drawCounts[v]) {
+            bindTerrain(dither);
+            drawTerrainRange(v, solid, drawCounts[v] - solid);
+        }
+    };
     auto bindMeshes = [&](VkPipeline p) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
         VkBuffer vb = m_meshes.vertexBuffer();
@@ -1385,8 +1421,15 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
             drawMeshes(false, 1);
         }
         if (drawCounts.size() > viewCount) {
-            bindTerrain(emulR ? m_terrainEmulPipe : m_terrainPipe);
-            drawTerrainView(viewCount);
+            // como la vista principal: cerca a lejos sin 'discard' (el suelo tapado no se sombrea) y la variante
+            // lejana donde el suelo ya es solo medias; antes todo iba con la variante de tramado
+            const VkPipeline dither = emulR ? m_terrainEmulPipe : m_terrainPipe;
+            if (m_settings->wireframe) {
+                bindTerrain(dither);
+                drawTerrainView(viewCount);
+            } else {
+                drawTerrainSorted(viewCount, m_reflSolidCount, m_reflFarFirst, emulR, dither);
+            }
         }
         if (!m_batches.empty()) {
             bindMeshes(emulR ? m_meshEmulPipe : m_meshPipe);
@@ -1438,22 +1481,9 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
             drawMeshes(false, 1);
         }
         stamp();  // solidos
-        const VkPipeline terrainSolid = emul ? m_terrainEmulSolidPipe : m_terrainSolidPipe;
-        if (terrainSolid && tp != m_terrainWire) {
+        if (tp != m_terrainWire) {
             // primero los nodos sin fundido (sin 'discard': early-Z), luego los que se funden
-            const u32 solid = std::min(m_terrainSolidCount, drawCounts[0]);
-            const u32 farFirst = std::min(m_terrainFarFirst, solid);
-            const VkPipeline terrainFar = emul ? m_terrainEmulFarPipe : m_terrainFarPipe;
-            bindTerrain(terrainSolid);
-            drawTerrainRange(0, 0, terrainFar ? farFirst : solid);
-            if (terrainFar && farFirst < solid) {
-                bindTerrain(terrainFar);
-                drawTerrainRange(0, farFirst, solid - farFirst);
-            }
-            if (solid < drawCounts[0]) {
-                bindTerrain(tp);
-                drawTerrainRange(0, solid, drawCounts[0] - solid);
-            }
+            drawTerrainSorted(0, m_terrainSolidCount, m_terrainFarFirst, emul, tp);
         } else {
             bindTerrain(tp);
             drawTerrainView(0);
@@ -1666,7 +1696,9 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
 
     m_stats.terrainNodesDrawn = drawCounts.empty() ? 0 : drawCounts[0];
     {
-        const auto* c = static_cast<const VkDrawIndexedIndirectCommand*>(f.indirect.mapped);
+        // de la copia en CPU (leer el buffer mapeado puede ser leer VRAM)
+        const VkDrawIndexedIndirectCommand* c = m_cullScratch.empty() ? nullptr : m_cullScratch[0].data();
+        if (!c) m_stats.terrainNodesDrawn = 0;
         u32 tris = 0;
         for (u32 i = 0; i < m_stats.terrainNodesDrawn; ++i) tris += c[i].indexCount / 3;
         m_stats.terrainTriangles = tris;

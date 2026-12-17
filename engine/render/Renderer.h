@@ -313,6 +313,8 @@ private:
     float m_terrainFarDist = 0.0f;  // distancia donde el suelo empieza a usar las medias (0 = nunca)
     u32 m_terrainFarFirst = 0;      // en la vista principal: [0, far) cercanos, [far, solid) lejanos, resto en fundido
     u32 m_terrainSolidCount = 0;  // nodos de la vista principal sin fundido (van primero en la lista)
+    u32 m_reflFarFirst = 0;       // lo mismo para la vista del reflejo del agua
+    u32 m_reflSolidCount = 0;
     VkPipeline m_terrainPipe = VK_NULL_HANDLE, m_terrainEmulPipe = VK_NULL_HANDLE, m_terrainWire = VK_NULL_HANDLE,
                m_terrainShadow = VK_NULL_HANDLE;
     VkPipeline m_meshPipe = VK_NULL_HANDLE, m_meshEmulPipe = VK_NULL_HANDLE, m_meshShadow = VK_NULL_HANDLE;
@@ -343,6 +345,9 @@ private:
     std::vector<MeshBatch> m_batches;
     std::vector<Frustum> m_frustaScratch;
     std::vector<u32> m_drawCountScratch;
+    // draws indirectos del terreno por vista, en memoria normal: el buffer indirecto mapeado puede estar en
+    // VRAM (Smart Access Memory), donde leer desde la CPU es lentisimo; se ordena aqui y se copia de una vez
+    std::vector<std::vector<VkDrawIndexedIndirectCommand>> m_cullScratch;
     mat4 m_shadowViewProj[4];
     RenderStats m_stats;
     bool m_swapchainDirty = false;
