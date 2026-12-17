@@ -10,6 +10,7 @@
 #include "core/Timer.h"
 #include "platform/Window.h"
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <fstream>
 
@@ -82,6 +83,7 @@ bool Renderer::init(Window& window, RenderSettings& settings, std::shared_ptr<co
                            .add(15, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)  // columnas de agua (WaterSim)
                            .add(16, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT) // escena sin agua (refraccion)
                            .add(17, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT) // su profundidad
+                           .add(18, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT) // cache del suelo (GroundCache)
                            .build(m_device);
     m_sceneLayout = createPipelineLayout(m_device, {m_sceneSetLayout}, sizeof(mat4), VK_SHADER_STAGE_VERTEX_BIT);
     m_scenePool.init(m_device, 8);  // por frame en vuelo: el conjunto de la escena y el del reflejo
@@ -141,6 +143,7 @@ bool Renderer::init(Window& window, RenderSettings& settings, std::shared_ptr<co
     m_post.init(m_device, m_passes, caps.hdrFormat, m_swapchain.format(), u32(m_frames.size()), m_pipelineCache);
     m_volClouds.init(m_device, m_passes, caps.hdrFormat, m_sceneSetLayout, m_pipelineCache);
     m_ui.init(m_device, m_post.outputRenderPass(), u32(m_frames.size()), m_pipelineCache);
+    createGroundCache();
 
     createShadowMaps();
     createSceneTargets();
@@ -412,6 +415,7 @@ void Renderer::createShadowMaps() {
             .image(12, m_groundMask.view, m_mapSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
             .image(13, m_noiseTex.view, m_noiseSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
             .buffer(15, f.water.buffer, 0, VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+            .image(18, m_groundCache.texture().view, m_groundCache.sampler(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
             .update(m_device, f.set);
         // la pasada del reflejo: lo mismo con su propio FrameUBO; en el hueco del reflejo, el ruido (no se lee)
         DescriptorWriter()
@@ -433,6 +437,7 @@ void Renderer::createShadowMaps() {
             .buffer(15, f.water.buffer, 0, VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
             .image(16, m_noiseTex.view, m_noiseSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
             .image(17, m_noiseTex.view, m_noiseSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            .image(18, m_groundCache.texture().view, m_groundCache.sampler(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
             .update(m_device, f.reflSet);
     }
     writeReflectionDescriptors();
@@ -569,8 +574,27 @@ void Renderer::recreateSwapchain() {
     m_swapchainDirty = false;
 }
 
+// Cache del suelo de biomas (GroundCache.h): el texel del nivel 0 es la mitad del de las texturas de
+// superficie (baldosa de 5 m): de cerca las texturas se ven ampliadas y con 2 texeles de cache por texel
+// la mezcla estocastica no se emborrona. Los niveles llegan a la distancia de vision (la niebla cierra antes).
+void Renderer::createGroundCache() {
+    const u32 res = std::bit_floor(u32(std::max(256, m_settings->groundCacheRes)));
+    const float texel0 = 5.0f / float(2u * std::max(1u, m_surfaceTex.extent.width));
+    m_groundCache.init(m_device, m_passes, m_sceneSetLayout, res, texel0, m_settings->viewDistance, m_settings->textureAnisotropy);
+}
+
 void Renderer::applySettings() {
     vkDeviceWaitIdle(m_device.handle());
+    if (m_settings->viewDistance > m_groundCache.reach()) {  // mas niveles
+        m_groundCache.shutdown();
+        createGroundCache();
+        m_groundCache.createPipeline(m_pipelineCache);
+        for (FrameData& f : m_frames)
+            for (VkDescriptorSet set : {f.set, f.reflSet})
+                DescriptorWriter()
+                    .image(18, m_groundCache.texture().view, m_groundCache.sampler(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                    .update(m_device, set);
+    }
     int wantRes = m_settings->shadows && m_settings->shadowMaps ? m_settings->shadowResolution : 16;
     if (wantRes != m_shadowRes) {
         destroyShadowMaps();
@@ -720,6 +744,7 @@ void Renderer::createPipelines() {
     for (auto s : {terrainVs, terrainFs, terrainShadowVs, meshVs, meshFs, meshShadowVs, meshShadowFs, fullVs, skyFs, waterVs, waterFs,
                    cloudVs, cloudFs})
         vkDestroyShaderModule(m_device.handle(), s, nullptr);
+    m_groundCache.createPipeline(m_pipelineCache);
 }
 
 // HZ_SHADER_STATS=1 en GPUs AMD: registros, memoria de intercambio y ocupacion de los shaders de
@@ -748,6 +773,7 @@ void Renderer::destroyPipelines() {
                          m_skyPipe, m_cloudPipe, m_waterPipe, m_waterFxPipe, m_meshEdgePipe, m_meshEmulEdgePipe, m_terrainSolidPipe,
                          m_terrainEmulSolidPipe, m_meshSolidPipe, m_meshEmulSolidPipe, m_terrainFarPipe, m_terrainEmulFarPipe})
         if (p) vkDestroyPipeline(m_device.handle(), p, nullptr);
+    m_groundCache.destroyPipeline();
 }
 
 // ---------------------------------------------------------------------------
@@ -953,6 +979,9 @@ void Renderer::updateFrameData(FrameData& f, const Camera& camIn, const SkyState
         u.calmWater = m_calmWater;
         u.worldMap2.z = (m_surfaceLayers > 1 && m_settings->textures) ? 1.0f : 0.0f;
         u.worldMap2.w = m_surfaceLayers > 1 ? 1.0f : 0.0f;  // tarjetas: el alpha test va siempre
+        // cache del suelo: solo con mapa y texturas (sin ellas se vacia y al volver se hornea entera)
+        if (u.worldMap2.z > 0.5f && u.worldMap2.y > 0.5f) m_groundCache.prepare(cam.position, u.groundCache, u.groundCacheOff);
+        else m_groundCache.invalidate();
     }
     {
         // Cielo pintado (cielos de N64/PS2): lo da el timecyc o la paleta por elevacion del sol
@@ -1053,9 +1082,13 @@ void Renderer::updateFrameData(FrameData& f, const Camera& camIn, const SkyState
     drawCounts.assign(frusta.size(), 0);
     auto* cmds = static_cast<VkDrawIndexedIndirectCommand*>(f.indirect.mapped);
     const dvec3 camPos = cam.position;
+    if (m_cullScratch.size() < frusta.size()) m_cullScratch.resize(frusta.size());
     JobSystem::get().parallelFor(u32(frusta.size()), 1, [&](u32 begin, u32 end) {
         for (u32 v = begin; v < end; ++v) {
-            VkDrawIndexedIndirectCommand* out = cmds + size_t(v) * maxNodes;
+            // se escribe y ordena en memoria de la CPU; al buffer mapeado solo va una copia secuencial
+            std::vector<VkDrawIndexedIndirectCommand>& scratch = m_cullScratch[v];
+            scratch.resize(nodeCount);
+            VkDrawIndexedIndirectCommand* out = scratch.data();
             u32 count = 0;
             const Frustum& fr = frusta[v];
             for (u32 i = 0; i < nodeCount; ++i) {
@@ -1068,7 +1101,9 @@ void Renderer::updateFrameData(FrameData& f, const Camera& camIn, const SkyState
                 out[count++] = {nd.indexCount, 1, nd.slot * kTerrainMaxIndices, i32(nd.slot * kTerrainVertsPerNode), i};
             }
             drawCounts[v] = count;
-            if (v == 0) {
+            // la vista principal y la del reflejo del agua se ordenan igual (las sombras no lo necesitan)
+            const bool reflView = m_reflOn && v + 1 == u32(frusta.size()) && v > 0;
+            if (v == 0 || reflView) {
                 // Vista principal: primero los nodos sin fundido de LOD, de cerca a lejos (la prueba
                 // de profundidad temprana descarta el suelo tapado por lomas); despues los que estan
                 // enteros mas alla del detalle lejano (variante sin muestreo) y al final los que se
@@ -1093,9 +1128,15 @@ void Renderer::updateFrameData(FrameData& f, const Camera& camIn, const SkyState
                 while (n0 < count && cls(nodes[out[n0].firstInstance]) == 0) ++n0;
                 u32 n1 = n0;
                 while (n1 < count && cls(nodes[out[n1].firstInstance]) == 1) ++n1;
-                m_terrainFarFirst = n0;
-                m_terrainSolidCount = n1;
+                if (v == 0) {
+                    m_terrainFarFirst = n0;
+                    m_terrainSolidCount = n1;
+                } else {
+                    m_reflFarFirst = n0;
+                    m_reflSolidCount = n1;
+                }
             }
+            if (count > 0) std::memcpy(cmds + size_t(v) * maxNodes, out, sizeof(VkDrawIndexedIndirectCommand) * count);
         }
     });
     vmaFlushAllocation(m_device.allocator(), f.nodes.allocation, 0, VK_WHOLE_SIZE);
@@ -1191,7 +1232,7 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
     m_cpuAccum[1] += cpuLap();
     VK_CHECK(vkResetFences(m_device.handle(), 1, &f.fence));
     // perfil de GPU: lee las marcas del fotograma que uso este FrameData (ya terminado)
-    static const char* kMarkNames[kGpuMarks] = {"inicio", "sombras", "reflejo", "solidos", "terreno", "follaje", "cielo", "agua", "bordes", "nubes", "post"};
+    static const char* kMarkNames[kGpuMarks] = {"inicio", "suelo", "sombras", "reflejo", "solidos", "terreno", "follaje", "cielo", "agua", "bordes", "nubes", "post"};
     if (m_gpuProf && f.timestampCount > 1) {
         u64 ts[kGpuMarks] = {};
         if (vkGetQueryPoolResults(m_device.handle(), f.timestamps, 0, f.timestampCount, sizeof(ts), ts, sizeof(u64), VK_QUERY_RESULT_64_BIT) ==
@@ -1299,6 +1340,30 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
         vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &off);
         vkCmdBindIndexBuffer(cmd, m_terrain.indexBuffer(), 0, VK_INDEX_TYPE_UINT16);
     };
+    // Lista de la vista v ya ordenada (updateFrameData): [0, farFirst) cercanos sin 'discard' (prueba de
+    // profundidad temprana), [farFirst, solid) enteros mas alla del detalle lejano (variante sin muestreo)
+    // y el resto en fundido de LOD (variante con tramado). Sin variantes solidas, todo con 'dither'.
+    auto drawTerrainSorted = [&](u32 v, u32 solidCount, u32 farFirstIn, bool emulMode, VkPipeline dither) {
+        const VkPipeline solidPipe = emulMode ? m_terrainEmulSolidPipe : m_terrainSolidPipe;
+        if (!solidPipe) {
+            bindTerrain(dither);
+            drawTerrainView(v);
+            return;
+        }
+        const u32 solid = std::min(solidCount, drawCounts[v]);
+        const u32 farFirst = std::min(farFirstIn, solid);
+        const VkPipeline farPipe = emulMode ? m_terrainEmulFarPipe : m_terrainFarPipe;
+        bindTerrain(solidPipe);
+        drawTerrainRange(v, 0, farPipe ? farFirst : solid);
+        if (farPipe && farFirst < solid) {
+            bindTerrain(farPipe);
+            drawTerrainRange(v, farFirst, solid - farFirst);
+        }
+        if (solid < drawCounts[v]) {
+            bindTerrain(dither);
+            drawTerrainRange(v, solid, drawCounts[v] - solid);
+        }
+    };
     auto bindMeshes = [&](VkPipeline p) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
         VkBuffer vb = m_meshes.vertexBuffer();
@@ -1316,6 +1381,9 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
             drawCalls++;
         }
     };
+    // suelo de biomas que entra en la cache (franjas nuevas al moverse; todo al empezar o tras un salto)
+    m_groundCache.record(cmd, f.set);
+    stamp();  // suelo
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_sceneLayout, 0, 1, &f.set, 0, nullptr);
 
     // --- Sombras (una pasada de profundidad por cascada)
@@ -1385,8 +1453,15 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
             drawMeshes(false, 1);
         }
         if (drawCounts.size() > viewCount) {
-            bindTerrain(emulR ? m_terrainEmulPipe : m_terrainPipe);
-            drawTerrainView(viewCount);
+            // como la vista principal: cerca a lejos sin 'discard' (el suelo tapado no se sombrea) y la variante
+            // lejana donde el suelo ya es solo medias; antes todo iba con la variante de tramado
+            const VkPipeline dither = emulR ? m_terrainEmulPipe : m_terrainPipe;
+            if (m_settings->wireframe) {
+                bindTerrain(dither);
+                drawTerrainView(viewCount);
+            } else {
+                drawTerrainSorted(viewCount, m_reflSolidCount, m_reflFarFirst, emulR, dither);
+            }
         }
         if (!m_batches.empty()) {
             bindMeshes(emulR ? m_meshEmulPipe : m_meshPipe);
@@ -1438,22 +1513,9 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
             drawMeshes(false, 1);
         }
         stamp();  // solidos
-        const VkPipeline terrainSolid = emul ? m_terrainEmulSolidPipe : m_terrainSolidPipe;
-        if (terrainSolid && tp != m_terrainWire) {
+        if (tp != m_terrainWire) {
             // primero los nodos sin fundido (sin 'discard': early-Z), luego los que se funden
-            const u32 solid = std::min(m_terrainSolidCount, drawCounts[0]);
-            const u32 farFirst = std::min(m_terrainFarFirst, solid);
-            const VkPipeline terrainFar = emul ? m_terrainEmulFarPipe : m_terrainFarPipe;
-            bindTerrain(terrainSolid);
-            drawTerrainRange(0, 0, terrainFar ? farFirst : solid);
-            if (terrainFar && farFirst < solid) {
-                bindTerrain(terrainFar);
-                drawTerrainRange(0, farFirst, solid - farFirst);
-            }
-            if (solid < drawCounts[0]) {
-                bindTerrain(tp);
-                drawTerrainRange(0, solid, drawCounts[0] - solid);
-            }
+            drawTerrainSorted(0, m_terrainSolidCount, m_terrainFarFirst, emul, tp);
         } else {
             bindTerrain(tp);
             drawTerrainView(0);
@@ -1666,7 +1728,9 @@ bool Renderer::render(const Camera& camera, const SkyState& sky, float time) {
 
     m_stats.terrainNodesDrawn = drawCounts.empty() ? 0 : drawCounts[0];
     {
-        const auto* c = static_cast<const VkDrawIndexedIndirectCommand*>(f.indirect.mapped);
+        // de la copia en CPU (leer el buffer mapeado puede ser leer VRAM)
+        const VkDrawIndexedIndirectCommand* c = m_cullScratch.empty() ? nullptr : m_cullScratch[0].data();
+        if (!c) m_stats.terrainNodesDrawn = 0;
         u32 tris = 0;
         for (u32 i = 0; i < m_stats.terrainNodesDrawn; ++i) tris += c[i].indexCount / 3;
         m_stats.terrainTriangles = tris;
@@ -1691,6 +1755,7 @@ void Renderer::shutdown() {
     savePipelineCache();
     m_terrain.shutdown();
     m_prelight.shutdown();
+    m_groundCache.shutdown();
     m_meshes.shutdown();
     m_ui.shutdown();
     m_post.shutdown();

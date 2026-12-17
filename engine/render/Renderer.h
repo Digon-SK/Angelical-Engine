@@ -1,5 +1,6 @@
 #pragma once
 #include "Camera.h"
+#include "GroundCache.h"
 #include "MatFX.h"
 #include "MeshBuilder.h"
 #include "MeshLibrary.h"
@@ -54,6 +55,8 @@ struct FrameUniforms {
     vec4 waterTint;       //   multiplica lo que se ve a traves
     vec4 waterReflect;    //   multiplica el reflejo
     vec4 reflectInfo;     // reflejo plano del agua: x = pasada del reflejo, y = nivel del plano, z = hay imagen de reflejo
+    vec4 groundCache;     // cache del suelo (GroundCache.h): 1 / lado del nivel 0, niveles, 1 / semilado cubierto, 1 / texel
+    vec4 groundCacheOff[8];  // uv de la camara en cada nivel (xy nivel 2k, zw 2k + 1)
 };
 constexpr u32 kMaxPointLights = 16;
 
@@ -175,14 +178,14 @@ private:
         u32 timestampCount = 0;
     };
     // Perfil de GPU: marcas de tiempo por pasada, medias al log cada 2 s
-    static constexpr u32 kGpuMarks = 11;
+    static constexpr u32 kGpuMarks = 12;
     bool m_gpuProf = false;
     bool m_screenshotDone = false;
     void captureSwapchain(u32 imageIndex, const char* path);
     float m_timestampPeriod = 1.0f;
     double m_gpuAccum[kGpuMarks] = {};
     double m_cpuAccum[8] = {};
-    double m_gpuMin[kGpuMarks] = {1e9, 1e9, 1e9, 1e9, 1e9, 1e9, 1e9, 1e9, 1e9, 1e9, 1e9};
+    double m_gpuMin[kGpuMarks] = {1e9, 1e9, 1e9, 1e9, 1e9, 1e9, 1e9, 1e9, 1e9, 1e9, 1e9, 1e9};
     u32 m_gpuFrames = 0;
     double m_gpuLastLog = 0.0;
     struct GpuInstance {
@@ -207,6 +210,7 @@ private:
     void createShadowMaps();
     void destroyShadowMaps();
     void createPipelines();
+    void createGroundCache();
     void destroyPipelines();
     void createSwapchainFramebuffers();
     void destroySwapchainFramebuffers();
@@ -230,6 +234,7 @@ private:
     UiRenderer m_ui;
     TerrainSystem m_terrain;
     PrelightShadows m_prelight;
+    GroundCache m_groundCache;  // suelo de biomas horneado alrededor de la camara
     MatFXLibrary m_matfx;
     struct Blob { dvec3 feet; float radius; };
     std::vector<Blob> m_blobs;
@@ -313,6 +318,8 @@ private:
     float m_terrainFarDist = 0.0f;  // distancia donde el suelo empieza a usar las medias (0 = nunca)
     u32 m_terrainFarFirst = 0;      // en la vista principal: [0, far) cercanos, [far, solid) lejanos, resto en fundido
     u32 m_terrainSolidCount = 0;  // nodos de la vista principal sin fundido (van primero en la lista)
+    u32 m_reflFarFirst = 0;       // lo mismo para la vista del reflejo del agua
+    u32 m_reflSolidCount = 0;
     VkPipeline m_terrainPipe = VK_NULL_HANDLE, m_terrainEmulPipe = VK_NULL_HANDLE, m_terrainWire = VK_NULL_HANDLE,
                m_terrainShadow = VK_NULL_HANDLE;
     VkPipeline m_meshPipe = VK_NULL_HANDLE, m_meshEmulPipe = VK_NULL_HANDLE, m_meshShadow = VK_NULL_HANDLE;
@@ -343,6 +350,9 @@ private:
     std::vector<MeshBatch> m_batches;
     std::vector<Frustum> m_frustaScratch;
     std::vector<u32> m_drawCountScratch;
+    // draws indirectos del terreno por vista, en memoria normal: el buffer indirecto mapeado puede estar en
+    // VRAM (Smart Access Memory), donde leer desde la CPU es lentisimo; se ordena aqui y se copia de una vez
+    std::vector<std::vector<VkDrawIndexedIndirectCommand>> m_cullScratch;
     mat4 m_shadowViewProj[4];
     RenderStats m_stats;
     bool m_swapchainDirty = false;

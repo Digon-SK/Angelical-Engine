@@ -106,6 +106,7 @@ void RenderSettings::load(const Config& c) {
     matfxDual = c.getFloat("render.matfx_dual", matfxDual);
     foliageSoftEdge = std::clamp(c.getFloat("render.foliage_soft_edge", foliageSoftEdge), 0.0f, 8.0f);
     terrainFarTexels = std::clamp(c.getFloat("render.terrain_far_texels", terrainFarTexels), 0.0f, 32.0f);
+    groundCacheRes = std::clamp(c.getInt("render.ground_cache_res", groundCacheRes), 256, 4096);
     vsync = c.getBool("render.vsync", vsync);
     maxFps = c.getInt("render.max_fps", maxFps);
     framesInFlight = std::clamp(c.getInt("render.frames_in_flight", framesInFlight), 1, 3);
