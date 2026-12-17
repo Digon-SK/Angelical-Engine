@@ -95,6 +95,8 @@ void DayNightCycle::recompute() {
     s.filterTint = vec3(1.0f);
     s.filterAmount = s.trailsAmount = s.fogDensity = 1.0f;
     s.water = WaterColors{};
+    s.sunSize = 1.0f;
+    s.volCloudLit = s.volCloudShade = vec3(1.0f);
     if (timeCycle && timeCycle->enabled && !timeCycle->keys.empty()) {
         const TimeCycleKey k = timeCycle->sample(timeOfDay);
         s.lightColor = k.sun;
@@ -108,6 +110,9 @@ void DayNightCycle::recompute() {
         s.filterAmount = k.filterAmount;
         s.trailsAmount = k.trails;
         s.water = k.water;
+        s.sunSize = std::max(k.sunSize, 0.05f);
+        s.volCloudLit = glm::max(k.volCloudLit, vec3(0.0f));
+        s.volCloudShade = glm::max(k.volCloudShade, vec3(0.0f));
     }
 }
 

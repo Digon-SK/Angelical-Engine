@@ -53,7 +53,7 @@ CloudVSOut vertexMain(uint vertexId : SV_VulkanVertexID, uint instance : SV_Vulk
     o.v.fade = 1.0 - smoothstep(0.30, 0.47, edge);
     o.position = mul(float4(rel, 1.0), frame.viewProj);
     o.position.z = 0.0;  // en el plano lejano: lo opaco las tapa, igual que al cielo
-    if (frame.gSkyTop.w > 0.5 || frame.skyBand.w <= 0.0) o.position = float4(0.0);  // estilo grafico / sin nubes
+    if (frame.skyBand.w <= 0.0) o.position = float4(0.0);  // sin nubes
     return o;
 }
 
@@ -67,7 +67,7 @@ float4 fragmentScene(CloudVaryings i) {
     float3 col = lerp(frame.cloudShade.rgb, frame.cloudLit.rgb, t.g) + float3(1.0, 0.9, 0.75) * pow(mu, 12.0) * 0.2;
     // perspectiva aerea: las lejanas, pegadas al horizonte, toman el tono del cielo de detras
     col = lerp(col, skyGradient(dir.y), smoothstep(0.22, 0.0, dir.y) * 0.55);
-    return float4(displayToScene(col), a);
+    return float4(applyUnderwater(displayToScene(col), dir * 1e6), a);
 }
 
 // Sin HDR (como en PS2): la escena se guarda en 8 bits y se recorta en blanco al escribir, asi que

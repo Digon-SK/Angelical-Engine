@@ -17,6 +17,10 @@ class TerrainGenerator;
 //
 // Las dos siguen al jugador con direccionamiento circular: al moverse solo cambian de sitio las columnas
 // que salen por un lado y entran por el otro.
+//
+// La fisica solo corre cerca del jugador: las columnas a mas de setRadii() de el (y las de tierra) estan
+// desactivadas en Box3D y se mueven solas con el mismo temblor y mar de fondo, sin ondas ni rebotes. Un
+// margen amortiguado dentro del radio se come las ondas que llegan al borde.
 class WaterSim : NonCopyable {
 public:
     static constexpr int kN = 64;               // columnas por lado (potencia de 2: el shader usa & 63)
@@ -31,6 +35,8 @@ public:
     static constexpr u32 kGpuVec4 = kGpuHeader + kGpuNear + kGpuSwell + kGpuFx;
 
     bool init(std::shared_ptr<const TerrainGenerator> terrain);
+    // Radio (m) alrededor del jugador en el que el agua tiene fisica: rejilla cercana y mar de fondo
+    void setRadii(float nearRadius, float swellRadius);
     void shutdown();
 
     // Un paso fijo (dentro de PhysicsWorld::update, antes del paso del mundo principal)
@@ -43,6 +49,10 @@ public:
     float offset(double x, double z) const;
     // Nivel del agua en reposo (-1000 si no hay) segun el mapa y los parajes; el mar donde el suelo queda debajo
     float restLevel(double x, double z) const;
+    // Superficie del agua en (x, z) tal como se dibuja este fotograma (la ola interpolada como en la GPU, triangulos de
+    // la malla cercana, mar de fondo suavizado como wsSwell); -1000 si el suelo queda por encima. Para saber si la
+    // camara esta bajo el agua: con otra cuenta, a ras de la superficie, la imagen y el efecto no coincidian
+    float surfaceAt(double x, double z) const;
 
     // Una parte de un cuerpo (esfera) que se mueve por el agua: empuja las columnas que toca
     void push(const dvec3& p, float radius, const vec3& velocity);
@@ -57,7 +67,8 @@ public:
 
     struct Stats {
         float stepMs = 0.0f;
-        u32 columns = 0;
+        u32 columns = 0;      // columnas con fisica
+        u32 wetColumns = 0;   // columnas con agua en las dos ventanas
     };
     const Stats& stats() const { return m_stats; }
 
@@ -73,6 +84,10 @@ private:
         std::vector<b3BodyId> body;
         std::vector<float> y, prevY, push, level, ground;
         std::vector<u8> wet;
+        std::vector<u8> sim;     // cuerpo activo en Box3D (con agua y dentro del radio)
+        std::vector<float> tgt;  // movimiento sin fisica (temblor o mar de fondo) de cada columna
+        float radius = 1e9f;
+        u32 simCount = 0;
         i64 oi = 0, oj = 0;  // indice de mundo de la primera columna
         bool placed = false, active = false, probed = false;
         i64 probeI = 0, probeJ = 0;
@@ -86,6 +101,9 @@ private:
     void stepNear(float dt);
     void stepSwell(float dt);
     void integrate(Grid& g, float dt);
+    void updateSim(Grid& g, float dt);
+    // distancia, en celdas, de la columna al borde del radio con fisica (negativa fuera)
+    float radiusMargin(const Grid& g, i64 i, i64 j) const;
     float ambient(i64 i, i64 j, double time) const;
     float swellAt(double x, double z, double time, float* velocity = nullptr) const;
     float bilinear(const Grid& g, double x, double z) const;
@@ -102,8 +120,10 @@ private:
     int m_nextSource = 0;
     std::vector<Train> m_trains;
     bool m_swellOdd = false;  // el mar de fondo avanza un paso si y otro no
+    float m_drawAlpha = 1.0f, m_drawSwellAlpha = 1.0f;  // interpolacion del ultimo frame() (surfaceAt)
     std::vector<float> m_target, m_targetPrev;
     double m_time = 0.0;
+    dvec3 m_focus{0.0};
     float m_dt = 1.0f / 60.0f;
 
     struct Fx {

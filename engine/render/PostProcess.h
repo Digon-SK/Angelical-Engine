@@ -32,6 +32,12 @@ public:
         // trails: lleva un punto de la pantalla actual (NDC + profundidad) a la del frame anterior
         mat4 reproject{1.0f};
         bool reprojectValid = false;  // false = primer frame o salto de camara: se reinicia la estela
+        bool underwater = false;      // camara bajo el agua: la imagen se mece y flotan motas (composite.slang)
+        mat4 invViewProj{1.0f};       // de la camara, relativa a ella (sin traslacion): rayo de cada pixel
+        vec3 cameraPos{0.0f};         // posicion de la camara modulo 512 m (las motas se anclan al mundo)
+        vec3 forward{0.0f, 0.0f, -1.0f};
+        float waterDensity = 0.0f;    // 1/m (frame.underwater.z)
+        float waterAbove = 0.0f;      // m de agua sobre la camara (frame.underwater.y): las motas no salen de ahi
     };
     // 'overlay' se graba dentro de la ultima pasada (swapchain), tras la composicion: UI/HUD
     using OverlayFn = std::function<void(VkCommandBuffer)>;
@@ -62,7 +68,7 @@ private:
     VkDescriptorSetLayout m_texLayout = VK_NULL_HANDLE, m_uboLayout = VK_NULL_HANDLE;
     VkPipelineLayout m_layout = VK_NULL_HANDLE;
     VkRenderPass m_hdrPass = VK_NULL_HANDLE, m_hdrLoadPass = VK_NULL_HANDLE, m_ldrPass = VK_NULL_HANDLE, m_outputPass = VK_NULL_HANDLE;
-    VkPipeline m_prefilter = VK_NULL_HANDLE, m_down = VK_NULL_HANDLE, m_up = VK_NULL_HANDLE, m_bright = VK_NULL_HANDLE,
+    VkPipeline m_prefilter = VK_NULL_HANDLE, m_down = VK_NULL_HANDLE, m_up = VK_NULL_HANDLE, m_bright = VK_NULL_HANDLE, m_glare = VK_NULL_HANDLE,
                m_blur = VK_NULL_HANDLE, m_kawase = VK_NULL_HANDLE, m_composite = VK_NULL_HANDLE, m_compositeOut = VK_NULL_HANDLE,
                m_fxaa = VK_NULL_HANDLE, m_trails = VK_NULL_HANDLE, m_trailsComp = VK_NULL_HANDLE;
     VkRenderPass m_historyPass = VK_NULL_HANDLE;  // historia de los trails en RGBA16F

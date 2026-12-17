@@ -142,22 +142,81 @@ void icoCorner(int2 c, float3 p, float2 slope, inout float2 refr, inout float2 r
     nrm += weight * n.xz;
 }
 
-float4 graphicWater(WaterVaryings i, int mode, float depth) {
-    // estilo grafico: agua plana en bandas limpias (no degradado)
-    float3 world = i.rel + frame.cameraWorld.xyz;
-    float tropic = smoothstep(17000.0, 21000.0, world.z);
-    float shallow = exp(-depth * (mode >= 1 ? 0.35 : 0.18));
-    float fresnel = 0.02 + 0.98 * pow(1.0 - max(normalize(-i.rel).y, 0.0), 5.0);
-    float3 c0 = lerp(float3(0.20, 0.36, 0.55), float3(0.24, 0.62, 0.66), tropic);
-    float3 c1 = lerp(float3(0.33, 0.62, 0.70), float3(0.40, 0.84, 0.80), tropic);
-    if (mode >= 1) { c0 = float3(0.22, 0.42, 0.48); c1 = float3(0.34, 0.58, 0.56); }
-    float3 c = lerp(c0, c1, step(0.45, shallow));
-    c = saturate(c * frame.waterTint.rgb / float3(0.75, 0.8125, 0.9375) + frame.waterDeep.rgb - float3(0.115, 0.122, 0.105));  // timecyc
-    c = lerp(c, pow(frame.gHorizon.rgb, float3(1.0 / 2.2)), step(0.55, fresnel) * 0.5);
-    float3 body = pow(c, float3(2.2)) * (frame.ambientSky.rgb * 0.6 + frame.lightColor.rgb * 0.25);
-    float3 col = applyFog(body, i.rel);
-    float alpha = lerp(lerp(0.55, 0.96, saturate(depth * 0.25)), 1.0, fresnel * 0.4) * i.info.y;
-    return toSceneTarget(float4(col * alpha, alpha));
+// El sol reflejado en el agua. Su forma es la del sol: en agua lisa (con el mar de fondo) la imagen del sol y de un
+// circulo del cielo alrededor de el es redonda, como en un espejo, y ese circulo es el contorno del reflejo. Las
+// ondas solo desvian el rayo reflejado dentro de el, igual en todas direcciones, y deciden que trozos dan en el sol:
+// el dibujo de dentro, no la forma. Ese dibujo sale de las normales del agua: cada esquina de la rejilla de 0,5 m
+// (Box3D cerca, temblor de ICO fuera) toma la pendiente de sus vecinas y se interpola en suave en un punto que un
+// ruido arrastra (sin filas ni rombos). De lejos se lee a mas escala (ver la llamada) y sigue hecho de trozos hasta
+// el horizonte. Devuelve luz lineal de la escena sin exposicion, que pasa de blanco y alimenta el destello (bloom).
+// No hay sol donde no llega (sombra horneada, personajes).
+#define GLINT_SPREAD 3.5     // rad que desvia el rayo reflejado cada unidad de pendiente de la rejilla (el dibujo)
+#define GLINT_RADIUS 0.2     // rad: alcance de las ondas alrededor del sol, el radio del circulo del reflejo
+#define GLINT_MIN_PX 4.0     // pixeles que mide como poco una celda de la rejilla en el dibujo del sol
+
+// pendiente (m/m) de la superficie en una esquina de la rejilla, de sus cuatro vecinas
+float2 wsSlope(int2 c) {
+    float hx = wsCorner(c + int2(1, 0)) - wsCorner(c - int2(1, 0));
+    float hz = wsCorner(c + int2(0, 1)) - wsCorner(c - int2(0, 1));
+    return float2(hx, hz) * (WS_HSCALE / (2.0 * WS_CELL));
+}
+// Las mismas pendientes de las esquinas, pero leidas sin la forma de la rejilla: interpolacion suave entre las cuatro
+// esquinas de la celda (no plana por triangulo, que dibujaba rombos) en un punto que un ruido de dos escalas arrastra
+// hasta ~1 m y que fluye con el tiempo. La rejilla se dobla y se estira: los trozos de sol salen alargados, curvos y
+// de tamanos distintos, sin filas. Las alturas y la normal del agua (malla y reflejo) no cambian; solo donde se lee
+// la pendiente para el sol.
+float2 glintGridSlope0(float2 xz) {
+    float t = frame.cameraWorld.w;
+    float2 w1 = float2(tnoise2(xz * 0.31 + float2(t * 0.07, 3.1)), tnoise2(xz * 0.31 + float2(17.3, -t * 0.06))) - 0.5;
+    float2 q = xz + w1 * 2.2;
+    float2 w2 = float2(tnoise2(q * 1.05 + float2(41.7, t * 0.15)), tnoise2(q * 1.05 + float2(-t * 0.13, 9.2))) - 0.5;
+    float2 g = (q + w2 * 0.75) / WS_CELL;
+    int2 c = int2(floor(g));
+    float2 f = g - float2(c);
+    f = f * f * (3.0 - 2.0 * f);
+    float2 a = wsSlope(c), b = wsSlope(c + int2(1, 0)), d = wsSlope(c + int2(0, 1)), e = wsSlope(c + int2(1, 1));
+    return lerp(lerp(a, b, f.x), lerp(d, e, f.x), f.y);
+}
+// Igual en todas direcciones: el temblor y las ondas se inclinan mas hacia un lado que hacia otro, y como el rayo
+// reflejado se mueve en el marco de la vista (que gira por la pantalla mirando desde arriba), esa forma alargada
+// giraba con el y curvaba el reflejo. Sumando el mismo dibujo girado 90 grados la inclinacion queda igual hacia
+// todos lados y el contorno del sol sale redondo.
+float2 glintGridSlope(float2 xz) {
+    float2 a = glintGridSlope0(xz);
+    float2 b = glintGridSlope0(float2(xz.y, -xz.x) + float2(53.1, 17.7));
+    return (a + float2(-b.y, b.x)) * 0.7071;
+}
+
+float3 sunReflection(float3 rel, float2 wave, float2 swell, float shadow) {
+    float3 L = normalize(frame.sunDir.xyz);
+    float up = smoothstep(-0.01, 0.05, L.y) * shadow;
+    if (up <= 0.0) return float3(0.0);
+    float3 V = normalize(-rel);
+    // donde cae el reflejo en agua lisa (con el mar de fondo): como en un espejo, la imagen del sol y de un circulo
+    // del cielo alrededor de el es redonda. 'off' = cuanto se desvia (rad) el rayo reflejado del sol, en el plano
+    // tangente al sol (horizontal / vertical del cielo)
+    float3 R0 = reflect(-V, normalize(float3(-swell.x, 1.0, -swell.y)));
+    if (dot(R0, L) <= 0.0) return float3(0.0);
+    float3 t1 = normalize(cross(float3(0.0, 1.0, 0.0), L) + float3(1e-5, 0.0, 0.0)), t2 = cross(L, t1);
+    float2 off = float2(dot(R0, t1), dot(R0, t2));
+    float d0 = length(off);
+    // las ondas solo mueven el rayo dentro de ese circulo, igual en todas direcciones (sin estirar el sol hacia la
+    // camara ni a lo ancho): deciden que trozos de dentro dan en el sol, es decir, el dibujo, no la forma
+    float2 along = normalize(rel.xz + float2(1e-5, 0.0)), side = float2(-along.y, along.x);
+    float2 dv = float2(dot(wave, side), dot(wave, along)) * GLINT_SPREAD;
+    float a = length(off + dv);
+    // disco del cielo: radio 0,0148 rad x tamano, + la rugosidad de cada faceta (0,04 rad)
+    float r = 0.0148 * max(frame.sunDir.w, 0.05);
+    float w2 = r * r * 0.35 + 0.0016;
+    float core = exp(-a * a / (2.0 * w2)) * min(1.0, r * r * 0.35 / w2 * 5.0);
+    // borde redondo y limpio: mas alla del alcance de las ondas no hay trozos sueltos
+    float rad = GLINT_RADIUS + r;
+    core *= 1.0 - smoothstep(rad * 0.7, rad, d0);
+    // resplandor: la luz que se escapa alrededor, redondo tambien
+    float halo = exp(-d0 * d0 / (2.0 * rad * rad * 0.36)) * 0.006;
+    float3 F = pow(frame.waterReflect.rgb, float3(2.2)) * 2.0;  // lo que refleja el agua (timecyc)
+    float clouds = 1.0 - 0.8 * saturate(frame.fogParams.w);
+    return frame.sunColor.rgb * 40.0 * F * (core + halo) * up * clouds;
 }
 
 [shader("fragment")]
@@ -173,7 +232,7 @@ float4 fragmentMain(WaterVaryings i, float4 fragPos : SV_Position) : SV_Target0 
         // cerca del jugador el agua la dibuja la malla de columnas (modo 4)
         float covered;
         // (dos celdas de solape para que el borde ondulado no abra rendijas; el estilo grafico no la usa)
-        if (frame.lighting.x != LIGHT_GRAPHIC && wsCellCovered(cell, 2, covered) && abs(covered - level) < 0.6) discard;
+        if (wsCellCovered(cell, 2, covered) && abs(covered - level) < 0.6) discard;
         // recorte con el mapa: el mar no se dibuja sobre los lagos y cada lago solo en su cuenca
         if (hasMap && mode != 2) {
             float wl = frame.worldMap.w + mapHeightTex.SampleLevel(mapUV(world.xz), 0.0).g * frame.worldMap2.x;
@@ -192,7 +251,6 @@ float4 fragmentMain(WaterVaryings i, float4 fragPos : SV_Position) : SV_Target0 
     // puerto y canales: fondos excavados que el mapa no conoce
     if (mode == 0 && all(world.xz > frame.calmWater.xy) && all(world.xz < frame.calmWater.zw)) depth = max(depth, 3.0);
 
-    if (frame.lighting.x == LIGHT_GRAPHIC) return graphicWater(i, mode, depth);
 
     // las tres esquinas del triangulo (diagonal (1,0)-(0,1), como la malla) y sus pesos
     float2 f = g - float2(cell);
@@ -211,6 +269,41 @@ float4 fragmentMain(WaterVaryings i, float4 fragPos : SV_Position) : SV_Target0 
 
     float2 suv = fragPos.xy * frame.screen.zw;
     float2 ndc = float2(suv.x * 2.0 - 1.0, 1.0 - suv.y * 2.0);
+
+    // la superficie vista desde abajo (camara bajo el agua). Lo de arriba solo se ve por la ventana de Snell, un cono
+    // de ~48,6 grados alrededor de la vertical: la copia de la escena sin agua, movida por las ondas igual que el fondo
+    // visto desde arriba (y ya cerrada con el agua que hay hasta la superficie: applyUnderwater). Fuera del cono la
+    // superficie es un espejo del agua (reflexion total): el color del agua, un poco mas claro con la luz que baja,
+    // con un borde brillante en el filo de la ventana
+    if (frame.underwater.x > 0.5 && i.rel.y > 0.0) {
+        float3 V = normalize(i.rel);
+        // las ondas del agua (el mismo dibujo que rompe el sol reflejado): rizan el filo de la ventana y el brillo
+        float2 wv = glintGridSlope(world.xz) * 4.5;
+        float3 n = normalize(float3(nrm.x * 2.0 - wv.x, 1.0, nrm.y * 2.0 - wv.y));
+        float cw = dot(V, n);
+        float win = smoothstep(0.6, 0.7, cw);
+        float2 auv = clamp(suv - dRefr * 1.5 - wv * 0.03, float2(0.001), float2(0.999));
+        float3 above = refractTex.SampleLevel(auv, 0.0).rgb;
+        float ex = max(sceneExposure(), 1e-4);
+        // reflexion total: la superficie es un espejo de lo que hay bajo el agua (el fondo, lo sumergido). Se lee de la
+        // copia de la escena en la direccion reflejada (la camara esta cerca del espejo: basta la direccion) y se
+        // cierra con el agua del tramo de mas, hasta la superficie; fuera de la imagen, el color del agua
+        float3 R = reflect(V, n);
+        float3 fogR = underwaterColor(R) * ex;
+        float3 tir = fogR;
+        float4 rc = mul(float4(R, 0.0), frame.viewProj);
+        if (rc.w > 1e-4) {
+            float2 ruv = rc.xy / rc.w * 0.5 + 0.5;
+            float edge = smoothstep(0.0, 0.06, min(min(ruv.x, ruv.y), min(1.0 - ruv.x, 1.0 - ruv.y)));
+            float3 mir = refractTex.SampleLevel(clamp(ruv, float2(0.001), float2(0.999)), 0.0).rgb;
+            tir = lerp(fogR, mir, edge);
+        }
+        tir = lerp(tir, fogR, 1.0 - exp(-length(i.rel) * frame.underwater.z));
+        float rim = smoothstep(0.5, 0.64, cw) * (1.0 - win);
+        float3 outc = lerp(tir, above * (1.0 + dot(wv, float2(0.8, 0.6)) * 1.5), win) + rim * underwaterColor(float3(0.0, 1.0, 0.0)) * ex * 0.6;
+        float a = i.info.y;
+        return float4(outc * a, a);
+    }
 
     // pasada 1: el fondo. En ICO es una poza pintada casi negra; aqui el fondo del mapa se oscurece con la hondura
     float2 buv = clamp(suv + dRefr, float2(0.001), float2(0.999));
@@ -250,9 +343,24 @@ float4 fragmentMain(WaterVaryings i, float4 fragPos : SV_Position) : SV_Target0 
         col = lerp(col, light * 0.95, foam);
     }
 
+    // el sol reflejado: las pendientes de las ondas en las esquinas (sin la forma de la rejilla), mas el mar de fondo.
+    // De lejos una celda de 0,5 m ya no cabe en un pixel: en vez de alisar el agua (el sol se volvia una mancha) se
+    // lee el mismo dibujo de ondas a mas escala, para que cada trozo siga midiendo unos pixeles y el camino del sol
+    // siga roto hasta el horizonte. Dos escalas vecinas (potencias de 2) fundidas: sin saltos al acercarse.
+    float pixAng = 2.0 / (abs(frame.proj[1][1]) * frame.screen.y);
+    float footprint = i.viewDepth * pixAng / sqrt(max(abs(normalize(i.rel).y), 0.02));
+    float lv = log2(max(footprint * GLINT_MIN_PX / WS_CELL, 1.0));
+    float s0 = exp2(floor(lv)), tl = frac(lv);
+    float2 wave = glintGridSlope(world.xz / s0);
+    if (tl > 0.0) wave = lerp(wave, glintGridSlope(world.xz / (s0 * 2.0) + 37.0), tl);
+    float sunLit = prelightShadow(i.rel, float3(0.0, 1.0, 0.0));
+    // el mar de fondo entra con su inclinacion real (x1,5), sin la exageracion del rizo: exagerado ponia el sol en
+    // islas enteras de ola de decenas de metros
+    float3 glints = sunReflection(i.rel, wave, slope * 1.5, sunLit);
+
     // niebla: la misma del resto de la escena, en lineal
     float ex = max(sceneExposure(), 1e-4);
-    float3 outc = applyFog(pow(saturate(col), float3(2.2)) / ex, i.rel) * ex;
+    float3 outc = applyFog(pow(saturate(col), float3(2.2)) / ex + glints, i.rel) * ex;
     float a = i.info.y;  // borde de la rejilla de los rios
     return float4(outc * a, a);
 }

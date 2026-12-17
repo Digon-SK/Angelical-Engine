@@ -32,128 +32,49 @@ void RenderSettings::applyPreset(QualityPreset p) {
     }
 }
 
-void RenderSettings::applyStyle(VisualStyle st) {
-    style = st;
+// El aspecto del juego: sexta generacion texturizada. Texturas de baja resolucion moduladas por luz Gouraud
+// (emulada por pixel para poder combinarla con sombras, niebla y otras tecnicas por fragmento), resplandor ancho
+// que "quema" cielos y zonas al sol, colores algo lavados y neblina luminosa de distancia. Resolucion interna al
+// 100 % de la ventana (render_scale); internal_height = 448 la reduce a las lineas de la consola.
+void RenderSettings::applyLook() {
     PostSettings& p = post;
-    // Valores comunes que cada estilo redefine
-    p.outlines = false;
     p.posterizeLevels = 0;
     p.chromaSubsampling = false;
     p.limitedRange = false;
-    p.cbOffset = p.crOffset = 0.0f;
     p.lumaGain = p.chromaGain = 1.0f;
-    p.paperGrain = false;
-    p.trails = false;
-    p.vcGlow = 0.12f;
     psxVertexSnap = false;
-    textures = st != VisualStyle::Graphic;  // el estilo grafico pinta tintas planas
+    textures = true;
+    fixedInternalHeight = 0;
+    lighting = LightingMode::VertexEmulated;
+    rimStrength = 0.0f;
+    // Imagen de ICO (ver PostSettings::icoDiffusion): difusion + ganancia por canal en color de
+    // pantalla y el fotograma anterior arrastrado (su "Feedback Effect", peso 32/128)
+    p.bloom = BloomMode::Ico;
+    p.vcGlow = 0.12f;
+    p.trails = true;
+    p.trailPersistence = 0.25f;
+    p.trailTint[0] = p.trailTint[1] = p.trailTint[2] = 1.0f;
+    p.bloomThreshold = 0.85f;
+    p.bloomLegacyIntensity = 0.65f;
+    p.bloomLegacyPasses = 3;
+    p.exposureBias = 0.15f;
+    p.fxaa = false;
+    // ICO no toca saturacion, contraste ni gamma: lo lavado sale de la difusion y del recorte
+    p.saturation = 1.0f;
+    p.contrast = 1.0f;
+    p.ycbcrGrading = false;
+    p.crOffset = 0.0f;
+    p.cbOffset = 0.0f;
+    p.mood = 0.0f;
+    p.vignette = 0.0f;
+    p.filmGrain = 0.0f;
+    p.dithering = true;
+    fogDensity = 0.00036f;      // niebla de distancia marcada: el paisaje se funde con el horizonte pintado
+    fogHeightFalloff = 0.0016f;
+    // prelight de ICO: el cielo solo rellena; el contraste lo ponen el sol y la oclusion de vertice
     ambientBoost = 1.0f;
-    ambientSaturation = 1.0f;
-    sunBoost = 1.0f;
-    switch (st) {
-    case VisualStyle::Modern:
-        fixedInternalHeight = 0;
-        lighting = LightingMode::PerPixel;
-        p.bloom = BloomMode::Modern;
-        p.fxaa = true;
-        p.saturation = 1.05f;
-        p.contrast = 1.0f;
-        p.vignette = 0.25f;
-        p.filmGrain = 0.02f;
-        p.dithering = true;
-        fogDensity = 0.00012f;
-        fogHeightFalloff = 0.0035f;
-        break;
-    case VisualStyle::PS2Stylized:
-    case VisualStyle::PS2Classic: {
-        const bool stylized = st == VisualStyle::PS2Stylized;
-        fixedInternalHeight = 448;  // resolucion interna de la consola, reescalada con filtro bilineal
-        lighting = stylized ? LightingMode::Cel : LightingMode::PerVertex;
-        celBands = 3;
-        rimStrength = 0.45f;
-        p.outlines = stylized;
-        p.outlineThickness = 1.0f;
-        p.bloom = BloomMode::Legacy;  // "glow" de la epoca: umbral + desenfoque a 1/4
-        p.bloomThreshold = 1.0f;
-        p.bloomLegacyIntensity = 0.55f;
-        p.bloomLegacyPasses = 2;
-        p.exposureBias = stylized ? 0.35f : 0.2f;
-        p.fxaa = false;
-        p.saturation = stylized ? 1.15f : 0.98f;
-        p.contrast = stylized ? 1.12f : 1.06f;
-        p.ycbcrGrading = true;
-        p.crOffset = -0.004f;  // tinte frio
-        p.cbOffset = 0.008f;
-        p.mood = stylized ? 0.5f : 1.0f;
-        p.vignette = 0.34f;
-        p.filmGrain = stylized ? 0.0f : 0.014f;
-        p.dithering = true;    // tramado ordenado visible: rasgo de la generacion
-        fogDensity = 0.00028f; // niebla densa: profundidad atmosferica + oculta el horizonte
-        fogHeightFalloff = 0.0025f;
-        break;
-    }
-    case VisualStyle::Graphic:
-        // Direccion de arte: fondos pintados de animacion + ilustracion japonesa. La paleta
-        // (cielo, niebla, luz, sombra) la decide la hora del dia; las superficies se pintan en
-        // dos tonos planos sin brillos, con contorno de tinta y niebla por capas.
-        fixedInternalHeight = 0;
-        lighting = LightingMode::Graphic;
-        rimStrength = 0.0f;
-        p.outlines = true;
-        p.outlineThickness = 1.4f;
-        p.bloom = BloomMode::Off;
-        p.exposureBias = 0.0f;
-        p.fxaa = true;
-        p.saturation = 1.0f;
-        p.contrast = 1.0f;
-        p.ycbcrGrading = false;
-        p.vignette = 0.16f;
-        p.filmGrain = 0.03f;
-        p.paperGrain = true;
-        p.dithering = true;
-        fogDensity = 0.00045f;     // la usa la niebla por capas (distancia, no altura)
-        fogHeightFalloff = 0.0025f;
-        break;
-    case VisualStyle::SixthGen:
-        // Texturas de baja resolucion moduladas por luz Gouraud (emulada por pixel para poder
-        // combinarla con sombras, niebla y otras tecnicas por fragmento). Resplandor ancho que
-        // "quema" cielos y zonas al sol, colores algo lavados y neblina luminosa de distancia.
-        // Resolucion interna al 100 % de la ventana (render_scale); internal_height = 448 la reduce
-        // a las lineas de la consola si se quiere el aspecto mas blando
-        fixedInternalHeight = 0;
-        lighting = LightingMode::VertexEmulated;
-        rimStrength = 0.0f;
-        // Imagen de ICO (ver PostSettings::icoDiffusion): difusion + ganancia por canal en color de
-        // pantalla y el fotograma anterior arrastrado (su "Feedback Effect", peso 32/128)
-        p.bloom = BloomMode::Ico;
-        p.vcGlow = 0.12f;
-        p.trails = true;
-        p.trailPersistence = 0.25f;
-        p.trailTint[0] = p.trailTint[1] = p.trailTint[2] = 1.0f;
-        p.bloomThreshold = 0.85f;
-        p.bloomLegacyIntensity = 0.65f;
-        p.bloomLegacyPasses = 3;
-        p.exposureBias = 0.15f;
-        p.fxaa = false;
-        // ICO no toca saturacion, contraste ni gamma: lo lavado sale de la difusion y del recorte
-        p.saturation = 1.0f;
-        p.contrast = 1.0f;
-        p.ycbcrGrading = false;
-        p.crOffset = 0.0f;
-        p.cbOffset = 0.0f;
-        p.mood = 0.0f;
-        p.vignette = 0.0f;
-        p.filmGrain = 0.0f;
-        p.dithering = true;
-        fogDensity = 0.00036f;      // niebla de distancia marcada: el paisaje se funde con el horizonte pintado
-        fogHeightFalloff = 0.0016f;
-        // prelight de ICO: el cielo solo rellena; el contraste lo ponen el sol y la oclusion de vertice
-        ambientBoost = 1.0f;
-        ambientSaturation = 0.45f;
-        sunBoost = 1.3f;
-        break;
-    default: break;
-    }
+    ambientSaturation = 0.45f;
+    sunBoost = 1.3f;
 }
 
 void RenderSettings::load(const Config& c) {
@@ -163,16 +84,9 @@ void RenderSettings::load(const Config& c) {
     else if (p == "medium") applyPreset(QualityPreset::Medium);
     else if (p == "ultra") applyPreset(QualityPreset::Ultra);
     else applyPreset(QualityPreset::High);
-    std::string st = c.getString("render.style", "modern");
-    if (st == "ps2") applyStyle(VisualStyle::PS2Stylized);
-    else if (st == "graphic") applyStyle(VisualStyle::Graphic);
-    else if (st == "ps2_classic") applyStyle(VisualStyle::PS2Classic);
-    else if (st == "sixth" || st == "ps2_tex") applyStyle(VisualStyle::SixthGen);
-    else applyStyle(VisualStyle::Modern);
+    applyLook();
     fixedInternalHeight = c.getInt("render.internal_height", fixedInternalHeight);
 
-    lighting = LightingMode(std::clamp(c.getInt("render.lighting", int(lighting)), 0, int(LightingMode::Count) - 1));
-    celBands = c.getInt("render.cel_bands", celBands);
     psxVertexSnap = c.getBool("render.psx_vertex_snap", psxVertexSnap);
     textures = c.getBool("render.textures", textures);
     surfaceTextures = c.getString("render.surface_textures", surfaceTextures);
@@ -211,6 +125,7 @@ void RenderSettings::load(const Config& c) {
     wireframe = c.getBool("render.wireframe", wireframe);
     maxTerrainNodes = c.getInt("render.max_terrain_nodes", maxTerrainNodes);
     clouds = c.getBool("render.clouds", clouds);
+    paintedClouds = c.getBool("render.painted_clouds", paintedClouds);
     volClouds.enabled = c.getBool("render.vol_clouds", volClouds.enabled);
     volClouds.base = c.getFloat("render.vol_cloud_base", volClouds.base);
     volClouds.top = std::max(volClouds.base + 50.0f, c.getFloat("render.vol_cloud_top", volClouds.top));
@@ -246,6 +161,9 @@ void RenderSettings::load(const Config& c) {
     post.icoGain[0] = c.getFloat("post.ico_gain_r", post.icoGain[0]);
     post.icoGain[1] = c.getFloat("post.ico_gain_g", post.icoGain[1]);
     post.icoGain[2] = c.getFloat("post.ico_gain_b", post.icoGain[2]);
+    post.glare = c.getBool("post.glare", post.glare);
+    post.glareIntensity = std::max(0.0f, c.getFloat("post.glare_intensity", post.glareIntensity));
+    post.glareThreshold = std::clamp(c.getFloat("post.glare_threshold", post.glareThreshold), 0.0f, 0.99f);
     post.vcOffset = c.getFloat("post.vc_offset", post.vcOffset);
     post.trails = c.getBool("post.trails", post.trails);
     post.trailPersistence = c.getFloat("post.trail_persistence", post.trailPersistence);
@@ -278,7 +196,6 @@ void RenderSettings::load(const Config& c) {
     post.filmGrain = c.getFloat("post.film_grain", post.filmGrain);
     post.chromaticAberration = c.getFloat("post.chromatic_aberration", post.chromaticAberration);
     post.posterizeLevels = c.getInt("post.posterize", post.posterizeLevels);
-    post.outlines = c.getBool("post.outlines", post.outlines);
     post.fxaa = c.getBool("post.fxaa", post.fxaa);
     post.depthOfField = c.getBool("post.dof", post.depthOfField);
     post.blurAmount = c.getFloat("post.blur", post.blurAmount);
@@ -288,7 +205,6 @@ void RenderSettings::load(const Config& c) {
 void RenderSettings::save(Config& c) const {
     static const char* presets[] = {"potato", "low", "medium", "high", "ultra"};
     c.set("render.preset", presets[int(preset)]);
-    c.set("render.lighting", std::to_string(int(lighting)));
     c.set("render.vsync", vsync ? "true" : "false");
     c.set("render.render_scale", std::to_string(renderScale));
     c.set("post.bloom", std::to_string(int(post.bloom)));
@@ -296,17 +212,13 @@ void RenderSettings::save(Config& c) const {
 }
 
 const char* toString(LightingMode m) {
-    static const char* n[] = {"Per-pixel", "Per-vertex (Gouraud)", "Cel shading", "Per-vertex emulado (per-pixel)", "Grafico (dos tonos)"};
+    static const char* n[] = {"Per-pixel", "Per-vertex (Gouraud)", "-", "Per-vertex emulado (per-pixel)"};
     return n[int(m)];
 }
 const char* toString(BloomMode m) {
     static const char* n[] = {"Bloom apagado", "Bloom clasico (umbral+gauss)", "Bloom moderno (cadena de mips)",
                               "Filtro de color PS2 (bloom VC)", "ICO (difusion + ganancia)"};
     return n[int(m)];
-}
-const char* toString(VisualStyle s) {
-    static const char* n[] = {"Moderno", "PS2 estilizado", "PS2 clasico", "Grafico (ilustracion)", "Sexta generacion (texturizado)"};
-    return n[int(s)];
 }
 const char* toString(QualityPreset p) {
     static const char* n[] = {"Potato", "Baja", "Media", "Alta", "Ultra"};

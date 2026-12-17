@@ -51,6 +51,8 @@ FxVSOut vertexMain(uint vertexId : SV_VulkanVertexID, uint instance : SV_VulkanI
 
 [shader("fragment")]
 float4 fragmentMain(FxVaryings i) : SV_Target0 {
+    // estelas, coronas y gotas son de la cara de arriba del agua: desde dentro se verian como aros flotando
+    if (frame.underwater.x > 0.5) discard;
     int type = int(i.data.x + 0.5);
     float age = i.data.y, seed = i.data.w;
     float2 uv = i.uv;

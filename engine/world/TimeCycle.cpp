@@ -183,6 +183,9 @@ TimeCycleKey TimeCycle::sample(float hour) const {
     forEachValue(bk, [&](float& v) { vb.push_back(v); });
     size_t i = 0;
     forEachValue(out, [&](float& v) { v = va[i] + (vb[i] - va[i]) * t; ++i; });
+    out.sunSize = A.sunSize + (B.sunSize - A.sunSize) * t;  // (va aparte: el formato .dat antiguo no lo tiene)
+    out.volCloudLit = glm::mix(A.volCloudLit, B.volCloudLit, t);  // (igual)
+    out.volCloudShade = glm::mix(A.volCloudShade, B.volCloudShade, t);
     out.hour = hour;
     return out;
 }

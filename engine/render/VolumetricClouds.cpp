@@ -167,7 +167,9 @@ void VolumetricClouds::init(Device& device, RenderPassCache& passes, VkFormat hd
     m_march = make("vol_clouds.frag.spv", m_lowPass, BlendMode::None);
     m_composite = make("vol_clouds_comp.frag.spv", m_hdrLoadPass, BlendMode::Alpha);
     vkDestroyShaderModule(device.handle(), vs, nullptr);
-    m_pool.init(device, 4);
+    m_main.pool.init(device, 2);
+    m_refl.pool.init(device, 2);
+    m_refl.flipped = true;
 }
 
 void VolumetricClouds::createLightGrid(RenderPassCache& passes) {
@@ -192,60 +194,75 @@ void VolumetricClouds::createLightGrid(RenderPassCache& passes) {
     VK_CHECK(vkCreateFramebuffer(m_device->handle(), &fi, nullptr, &m_gridFb));
 }
 
-void VolumetricClouds::destroyTargets() {
+void VolumetricClouds::destroyTarget(Target& t) {
     if (!m_device) return;
     VkDevice d = m_device->handle();
-    if (m_lowFb) vkDestroyFramebuffer(d, m_lowFb, nullptr);
-    if (m_hdrFb) vkDestroyFramebuffer(d, m_hdrFb, nullptr);
-    m_lowFb = m_hdrFb = VK_NULL_HANDLE;
-    destroyImage(*m_device, m_low);
-    m_pool.reset();
-    m_set = VK_NULL_HANDLE;
+    if (t.lowFb) vkDestroyFramebuffer(d, t.lowFb, nullptr);
+    if (t.hdrFb) vkDestroyFramebuffer(d, t.hdrFb, nullptr);
+    t.lowFb = t.hdrFb = VK_NULL_HANDLE;
+    destroyImage(*m_device, t.low);
+    t.pool.reset();
+    t.set = VK_NULL_HANDLE;
 }
 
-void VolumetricClouds::resize(u32 w, u32 h, int divisor, VkImageView hdrView, VkImageView depthView) {
-    destroyTargets();
-    m_divisor = divisor <= 2 ? 2 : 4;
-    m_w = w;
-    m_h = h;
-    m_lowW = std::max(1u, (w + u32(m_divisor) - 1) / u32(m_divisor));
-    m_lowH = std::max(1u, (h + u32(m_divisor) - 1) / u32(m_divisor));
-    m_low = createImage(*m_device, {kLowFormat, m_lowW, m_lowH, 1, 1, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT},
-                        "VolClouds");
+void VolumetricClouds::destroyTargets() {
+    destroyTarget(m_main);
+    destroyTarget(m_refl);
+}
+
+void VolumetricClouds::buildTarget(Target& t, u32 w, u32 h, int divisor, VkImageView colorView, VkImageView depthView) {
+    destroyTarget(t);
+    t.w = w;
+    t.h = h;
+    t.lowW = std::max(1u, (w + u32(divisor) - 1) / u32(divisor));
+    t.lowH = std::max(1u, (h + u32(divisor) - 1) / u32(divisor));
+    t.low = createImage(*m_device, {kLowFormat, t.lowW, t.lowH, 1, 1, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT},
+                        t.flipped ? "VolCloudsRefl" : "VolClouds");
     m_device->immediateSubmit([&](VkCommandBuffer cmd) {
-        imageBarrier(cmd, m_low.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
+        imageBarrier(cmd, t.low.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
                      VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
     });
     VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
     fi.renderPass = m_lowPass;
     fi.attachmentCount = 1;
-    fi.pAttachments = &m_low.view;
-    fi.width = m_lowW;
-    fi.height = m_lowH;
+    fi.pAttachments = &t.low.view;
+    fi.width = t.lowW;
+    fi.height = t.lowH;
     fi.layers = 1;
-    VK_CHECK(vkCreateFramebuffer(m_device->handle(), &fi, nullptr, &m_lowFb));
+    VK_CHECK(vkCreateFramebuffer(m_device->handle(), &fi, nullptr, &t.lowFb));
     fi.renderPass = m_hdrLoadPass;
-    fi.pAttachments = &hdrView;
+    fi.pAttachments = &colorView;
     fi.width = w;
     fi.height = h;
-    VK_CHECK(vkCreateFramebuffer(m_device->handle(), &fi, nullptr, &m_hdrFb));
+    VK_CHECK(vkCreateFramebuffer(m_device->handle(), &fi, nullptr, &t.hdrFb));
 
-    m_set = m_pool.allocate(m_setLayout);
+    t.set = t.pool.allocate(m_setLayout);
     DescriptorWriter()
         .image(0, depthView, m_point, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
-        .image(1, m_low.view, m_linear, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        .image(1, t.low.view, m_linear, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
         .image(2, m_shapeNoise.view, m_repeat, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
         .image(3, m_detailNoise.view, m_repeat, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
         .image(4, m_grid.view, m_point, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-        .update(*m_device, m_set);
+        .update(*m_device, t.set);
 }
 
-void VolumetricClouds::record(VkCommandBuffer cmd, VkDescriptorSet sceneSet, const VolumetricCloudSettings& s, float time,
-                              dvec3 cameraPos, vec3 lightDir) {
+void VolumetricClouds::resize(u32 w, u32 h, int divisor, VkImageView hdrView, VkImageView depthView) {
+    m_divisor = divisor <= 2 ? 2 : 4;
+    buildTarget(m_main, w, h, m_divisor, hdrView, depthView);
+}
+
+void VolumetricClouds::resizeReflection(u32 w, u32 h, VkImageView colorView, VkImageView depthView) {
+    // el reflejo ya va a menos resolucion y el agua lo deforma: basta un cuarto de la suya
+    buildTarget(m_refl, w, h, 4, colorView, depthView);
+}
+
+void VolumetricClouds::prepare(VkCommandBuffer cmd, VkDescriptorSet sceneSet, const VolumetricCloudSettings& s, float time, dvec3 cameraPos,
+                               vec3 lightDir) {
     const float dt = m_prevTime < 0.0f ? 0.0f : std::clamp(time - m_prevTime, 0.0f, 0.25f);
     m_prevTime = time;
     m_windOffset = glm::mod(m_windOffset + kWindDir * double(s.wind * dt), dvec2(kWindWrap));
-    if (!s.enabled || !m_lowFb) return;
+    m_enabled = s.enabled && m_main.lowFb;
+    if (!m_enabled) return;
 
     const float base = s.base, top = std::max(s.top, s.base + 50.0f);
     const float unit = (top - base) / 6.0f;  // m por unidad del ejemplo (su caja mide 6 de alto)
@@ -260,37 +277,22 @@ void VolumetricClouds::record(VkCommandBuffer cmd, VkDescriptorSet sceneSet, con
         vec4(std::max(s.detailScale, 0.01f), std::max(s.absorbCloud, 0.0f), std::max(s.absorbSun, 0.0f), std::max(s.ambient, 0.0f)),
         vec4(float(m_windOffset.x / unit), float(m_windOffset.y / unit), std::clamp(std::round(s.steps), 4.0f, 256.0f),
              std::clamp(std::round(s.lightSteps), 1.0f, 64.0f)),
-        vec4(float(m_lowW), float(m_lowH), 1.0f / float(m_lowW), 1.0f / float(m_lowH)),
+        vec4(0.0f),  // tamano del destino (draw)
         // u_phaseParams: el ejemplo trae (1,1,1,1), que con g = 1 anula la Henyey-Greenstein (fase
         // = 1); se usan los valores del metodo original de Lague: g delante, g detras, base, peso
         vec4(0.83f, 0.3f, 0.8f, 0.15f),
         vec4(float(gridOrigin.x - m_windOffset.x / double(unit)), float(gridOrigin.y - m_windOffset.y / double(unit)), float(gridStep),
              s.vertexLight ? 1.0f : 0.0f),
-        vec4(std::max(s.brightness, 0.0f), 0.0f, 0.0f, 0.0f),
+        vec4(std::max(s.brightness, 0.0f), 0.0f, 0.0f, 0.0f),  // y = imagen boca abajo (draw)
     };
-    auto pass = [&](VkRenderPass rp, VkFramebuffer fb, u32 w, u32 h, VkPipeline pipe) {
-        VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-        bi.renderPass = rp;
-        bi.framebuffer = fb;
-        bi.renderArea = {{0, 0}, {w, h}};
-        vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
-        VkViewport vp{0, 0, float(w), float(h), 0, 1};
-        VkRect2D sc{{0, 0}, {w, h}};
-        vkCmdSetViewport(cmd, 0, 1, &vp);
-        vkCmdSetScissor(cmd, 0, 1, &sc);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-        VkDescriptorSet sets[2] = {sceneSet, m_set};
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_layout, 0, 2, sets, 0, nullptr);
-        vkCmdPushConstants(cmd, m_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), push);
-        vkCmdDraw(cmd, 3, 1, 0, 0);
-        vkCmdEndRenderPass(cmd);
-    };
+    std::copy(std::begin(push), std::end(push), m_push);
     if (s.vertexLight) {
         const std::array<float, 11> params = {base, top, s.scale, s.threshold, s.density, s.heightFactor, s.detailScale,
                                                s.absorbSun, std::round(s.lightSteps), s.lightGrid, 0.0f};
         const bool dirty = gridOrigin != m_gridOrigin || params != m_gridParams || glm::dot(lightDir, m_gridLightDir) < 0.99999f;
         if (dirty) {
-            pass(m_gridPass, m_gridFb, kGridX * kGridY, kGridZ, m_gridPipe);
+            // la red no lee nada del destino: vale el set del principal
+            pass(cmd, m_gridPass, m_gridFb, u32(kGridX * kGridY), u32(kGridZ), m_gridPipe, sceneSet, m_main.set);
             m_gridOrigin = gridOrigin;
             m_gridParams = params;
             m_gridLightDir = lightDir;
@@ -298,15 +300,44 @@ void VolumetricClouds::record(VkCommandBuffer cmd, VkDescriptorSet sceneSet, con
     } else {
         m_gridOrigin = dvec2(1e30);  // al volver a activarla se rehace
     }
-    pass(m_lowPass, m_lowFb, m_lowW, m_lowH, m_march);
-    pass(m_hdrLoadPass, m_hdrFb, m_w, m_h, m_composite);
 }
+
+void VolumetricClouds::pass(VkCommandBuffer cmd, VkRenderPass rp, VkFramebuffer fb, u32 w, u32 h, VkPipeline pipe, VkDescriptorSet sceneSet,
+                            VkDescriptorSet set) {
+    VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    bi.renderPass = rp;
+    bi.framebuffer = fb;
+    bi.renderArea = {{0, 0}, {w, h}};
+    vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    VkViewport vp{0, 0, float(w), float(h), 0, 1};
+    VkRect2D sc{{0, 0}, {w, h}};
+    vkCmdSetViewport(cmd, 0, 1, &vp);
+    vkCmdSetScissor(cmd, 0, 1, &sc);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    VkDescriptorSet sets[2] = {sceneSet, set};
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_layout, 0, 2, sets, 0, nullptr);
+    vkCmdPushConstants(cmd, m_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(m_push), m_push);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRenderPass(cmd);
+}
+
+void VolumetricClouds::draw(VkCommandBuffer cmd, VkDescriptorSet sceneSet, Target& t) {
+    if (!m_enabled || !t.lowFb) return;
+    m_push[4] = vec4(float(t.lowW), float(t.lowH), 1.0f / float(t.lowW), 1.0f / float(t.lowH));
+    m_push[7].y = t.flipped ? 1.0f : 0.0f;
+    pass(cmd, m_lowPass, t.lowFb, t.lowW, t.lowH, m_march, sceneSet, t.set);
+    pass(cmd, m_hdrLoadPass, t.hdrFb, t.w, t.h, m_composite, sceneSet, t.set);
+}
+
+void VolumetricClouds::record(VkCommandBuffer cmd, VkDescriptorSet sceneSet) { draw(cmd, sceneSet, m_main); }
+void VolumetricClouds::recordReflection(VkCommandBuffer cmd, VkDescriptorSet reflSceneSet) { draw(cmd, reflSceneSet, m_refl); }
 
 void VolumetricClouds::shutdown() {
     if (!m_device) return;
     VkDevice d = m_device->handle();
     destroyTargets();
-    m_pool.destroy();
+    m_main.pool.destroy();
+    m_refl.pool.destroy();
     if (m_gridFb) vkDestroyFramebuffer(d, m_gridFb, nullptr);
     destroyImage(*m_device, m_grid);
     for (VkPipeline p : {m_march, m_composite, m_gridPipe})

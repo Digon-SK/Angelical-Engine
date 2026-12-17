@@ -34,54 +34,6 @@ float stars(float3 dir, float time) {
     return smoothstep(0.35, 0.0, d) * (h - 0.985) * 70.0 * twinkle;
 }
 
-float cloudDensity(float2 p, float coverage) {
-    float n = 0.0, amp = 0.5;
-    for (int i = 0; i < 5; ++i) {
-        n += amp * valueNoise(p);
-        p = p * 2.03 + float2(1.7, 9.2);
-        amp *= 0.5;
-    }
-    return smoothstep(1.0 - coverage, 1.0 - coverage + 0.35, n);
-}
-
-// Cielo del estilo grafico: degradado plano (cielo alto -> horizonte), sol y luna como discos
-// lisos con halo en anillos, nubes como manchas recortadas de dos tonos.
-float3 graphicSky(float3 dir, bool drawDiscs) {
-    float3 top = frame.gSkyTop.rgb, hor = frame.gHorizon.rgb;
-    float h = max(dir.y, 0.0);
-    float3 col = lerp(hor, top, smoothstep(0.0, 0.6, pow(h, 0.8)));
-    if (dir.y < 0.0) col = lerp(hor, frame.fogColor.rgb, saturate(-dir.y * 6.0));
-    float night = frame.sunColor.w;
-    float time = frame.cameraWorld.w;
-    if (drawDiscs) {
-        if (night > 0.001) {
-            float a = time * 0.002;
-            float3 sd = float3(cos(a) * dir.x - sin(a) * dir.z, dir.y, sin(a) * dir.x + cos(a) * dir.z);
-            col += float3(0.9, 0.9, 1.0) * step(0.5, stars(sd, time)) * 0.6 * night * smoothstep(0.0, 0.15, dir.y);
-        }
-        float3 sunDir = frame.sunDir.xyz;
-        float sunCos = dot(dir, sunDir);
-        float3 sunCol = lerp(frame.gLight.rgb, float3(1.0), 0.55);
-        float aa = 0.00004;
-        col = lerp(col, lerp(col, sunCol, 0.22), smoothstep(0.9965 - aa, 0.9965 + aa, sunCos) * (1.0 - night));  // halo
-        col = lerp(col, sunCol, smoothstep(0.99935 - aa, 0.99935 + aa, sunCos) * (1.0 - night));       // disco
-        float moonCos = dot(dir, frame.moonDir.xyz);
-        col = lerp(col, float3(0.95, 0.93, 0.85), smoothstep(0.9993 - aa, 0.9993 + aa, moonCos) * night);
-    }
-    if (frame.fogParams.z > 0.5 && dir.y > 0.01) {
-        float2 cp = (dir.xz / dir.y) * 1.2 + frame.cameraWorld.xz * 0.0005 + float2(time * 0.003, 0.0);
-        float c = cloudDensity(cp, frame.fogParams.w * 0.8);
-        float cs = cloudDensity(cp + float2(0.0, 0.06), frame.fogParams.w * 0.8);  // base algo desplazada = sombra
-        float fade = smoothstep(0.02, 0.15, dir.y);
-        float3 lit = lerp(hor, lerp(frame.gLight.rgb, float3(1.0), 0.4), 0.55);
-        float3 shade = lerp(hor, top, 0.25) * 0.92;
-        float inCloud = step(0.5, c) * fade;
-        float3 cloud = lerp(lit, shade, step(0.5, cs) * (1.0 - step(0.75, c)));
-        col = lerp(col, cloud, inCloud);
-    }
-    return col / max(frame.ambientSky.w, 1e-3);
-}
-
 // El cielo es solo el degradado pintado con el resplandor del sol y la luna (las nubes son objetos
 // aparte: shaders/clouds.slang)
 float3 paintedSky(float3 dir) {
@@ -89,7 +41,6 @@ float3 paintedSky(float3 dir) {
 }
 
 float3 skyColor(float3 dir, bool drawDiscs) {
-    if (frame.gSkyTop.w > 0.5) return graphicSky(dir, drawDiscs);
     float3 sunDir = frame.sunDir.xyz;
     float3 moonDir = frame.moonDir.xyz;
     float3 col = displayToScene(paintedSky(dir));
@@ -103,10 +54,14 @@ float3 skyColor(float3 dir, bool drawDiscs) {
             float3 sd = float3(cos(a) * dir.x - sin(a) * dir.z, dir.y, sin(a) * dir.x + cos(a) * dir.z);
             col += float3(stars(sd, time)) * night * smoothstep(0.0, 0.15, dir.y);
         }
-        // disco solar con oscurecimiento de borde
-        float sunCos = dot(dir, sunDir);
-        float sunDisc = smoothstep(0.99985, 0.99993, sunCos);
-        col += frame.sunColor.rgb * sunDisc * 40.0;
+        // disco solar, del tamano que da el timecyc (radio de fabrica 0,0148 rad). En la pasada del reflejo del
+        // agua no se dibuja: el sol reflejado son los brillos del agua (water.slang), no un disco en el espejo
+        if (frame.reflectInfo.x < 0.5) {
+            float sunCos = dot(dir, sunDir);
+            float r = 0.0148 * frame.sunDir.w;
+            float sunDisc = smoothstep(cos(r * 1.18), cos(r * 0.82), sunCos);
+            col += frame.sunColor.rgb * sunDisc * 40.0;
+        }
         // luna con fase (terminador aproximado)
         float moonCos = dot(dir, moonDir);
         if (moonCos > 0.9995) {

@@ -149,26 +149,30 @@ float ign(float2 px) { return frac(52.9829189 * frac(dot(px, float2(0.06711056, 
 // NDC de la escena para un uv de pantalla. La escena se dibuja con el viewport invertido en vertical
 // (altura negativa, Renderer.cpp): arriba de la imagen es y = +1. Estas pasadas usan un viewport
 // normal, asi que hay que darle la vuelta a la y para usar invViewProj.
-float2 sceneNdc(float2 uv) { return float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0); }
+// El reflejo del agua (pc.h.y = 1) va con viewport sin invertir (imagen boca abajo): ahi arriba es y = -1. Su
+// invViewProj lleva el espejo: devuelve los puntos reales (sobre el agua) vistos desde la camara reflejada, que esta
+// bajo el plano del agua a la misma distancia que la de verdad; los rayos salen de ella.
+float2 sceneNdc(float2 uv) { return float2(uv.x * 2.0 - 1.0, pc.h.y > 0.5 ? uv.y * 2.0 - 1.0 : 1.0 - uv.y * 2.0); }
+float3 viewOrigin() { return pc.h.y > 0.5 ? float3(0.0, 2.0 * (frame.reflectInfo.y - frame.cameraWorld.y), 0.0) : float3(0.0); }
 
 float3 rayDir(float2 ndc) {
     float4 p = mul(float4(ndc, 1.0, 1.0), frame.invViewProj);
-    return normalize(p.xyz / p.w);
+    return normalize(p.xyz / p.w - viewOrigin());
 }
 // distancia a la camara del punto de la escena en ese pixel (infinita si es cielo)
 float sceneDistance(float2 uv, float2 ndc) {
     float d = sceneDepth.SampleLevel(uv, 0.0).r;
     if (d <= 0.0) return 1e9;  // Z invertida: 0 = plano lejano
     float4 p = mul(float4(ndc, d, 1.0), frame.invViewProj);
-    return length(p.xyz / p.w);
+    return length(p.xyz / p.w - viewOrigin());
 }
 
 [shader("fragment")]
 float4 marchMain([[vk::location(0)]] float2 uv, float4 fragCoord : SV_Position) : SV_Target0 {
-    if (frame.gSkyTop.w > 0.5 || frame.skyBand.w <= 0.0) return float4(0.0);  // estilo grafico / sin nubes
+    if (frame.skyBand.w <= 0.0) return float4(0.0);  // sin nubes
     float unit = pc.a.z;
     float2 ndc = sceneNdc(uv);
-    float3 rayOrigin = frame.cameraWorld.xyz / unit;
+    float3 rayOrigin = (frame.cameraWorld.xyz + viewOrigin()) / unit;
     float3 rayDirection = rayDir(ndc);
 
     float baseU = pc.a.x / unit;
@@ -208,7 +212,8 @@ float4 marchMain([[vk::location(0)]] float2 uv, float4 fragCoord : SV_Position) 
     // la del sol/luna del frame; el ambiente del cielo rellena la sombra (el ejemplo no lo tiene)
     // (x brillo: con la radiancia del sol tal cual la nube sale como una pared blanca al sol y se
     // satura, sin que se vea su sombra)
-    float3 col = (lightEnergy * frame.lightColor.rgb + alpha * frame.ambientSky.rgb * pc.c.w) * pc.h.x;
+    // (los dos terminos llevan su color del timecyc: cara al sol y sombra)
+    float3 col = (lightEnergy * frame.lightColor.rgb * frame.volCloudLit.rgb + alpha * frame.ambientSky.rgb * pc.c.w * frame.volCloudShade.rgb) * pc.h.x;
     // niebla del horizonte a la distancia media de la nube, como el resto del paisaje
     float tc = dWeighted / alpha * unit;
     float3 c = applyFog(col / alpha, rayDirection * tc);

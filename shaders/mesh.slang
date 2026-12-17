@@ -267,7 +267,7 @@ float4 fragmentMain(SurfaceFragIn fin) : SV_Target0 {
     // aporta el detalle (cociente con su media): a distancia los mips convergen al color plano,
     // igual que los SLOD sin textura.
     int layer = int(vin.surf.x + 0.5) - 1;
-    const bool texOn = texturesOn() && frame.lighting.x != LIGHT_GRAPHIC;
+    const bool texOn = texturesOn();
     if (card) {
         // Tarjeta de follaje: textura con transparencia por UV + alpha test (siempre, aunque las
         // texturas de color esten apagadas: sin el recorte serian cuadrados)

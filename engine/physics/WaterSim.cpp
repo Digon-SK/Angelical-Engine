@@ -64,6 +64,39 @@ bool WaterSim::init(std::shared_ptr<const TerrainGenerator> terrain) {
     return true;
 }
 
+void WaterSim::setRadii(float nearRadius, float swellRadius) {
+    m_near.radius = std::max(nearRadius, 0.0f);
+    m_swell.radius = std::max(swellRadius, 0.0f);
+}
+
+float WaterSim::radiusMargin(const Grid& g, i64 i, i64 j) const {
+    const double dx = double(i) * double(g.cell) - m_focus.x, dz = double(j) * double(g.cell) - m_focus.z;
+    return float((double(g.radius) - std::sqrt(dx * dx + dz * dz)) / double(g.cell));
+}
+
+// Activa en Box3D las columnas con agua dentro del radio y desactiva las demas (no cuestan nada al resolver).
+// Una columna que entra en el radio arranca con el movimiento sin fisica que llevaba.
+void WaterSim::updateSim(Grid& g, float dt) {
+    g.simCount = 0;
+    for (i64 j = g.oj; j < g.oj + kN; ++j)
+        for (i64 i = g.oi; i < g.oi + kN; ++i) {
+            const int s = slotOf(i, j);
+            const bool want = g.wet[s] && radiusMargin(g, i, j) > 0.0f;
+            if (want != bool(g.sim[s])) {
+                if (want) {
+                    b3Body_Enable(g.body[s]);
+                    b3Body_SetTransform(g.body[s], b3Pos{double(i) * g.cell, double(g.level[s]) + double(g.y[s]), double(j) * g.cell},
+                                        b3Quat{{0.0f, 0.0f, 0.0f}, 1.0f});
+                    b3Body_SetLinearVelocity(g.body[s], {0.0f, (g.y[s] - g.prevY[s]) / dt, 0.0f});
+                } else {
+                    b3Body_Disable(g.body[s]);
+                }
+                g.sim[s] = want;
+            }
+            g.simCount += u32(want);
+        }
+}
+
 void WaterSim::createGrid(Grid& g) {
     b3WorldDef wd = b3DefaultWorldDef();
     wd.gravity = {0.0f, 0.0f, 0.0f};  // el peso de cada columna ya va en su fuerza hacia el nivel
@@ -79,6 +112,8 @@ void WaterSim::createGrid(Grid& g) {
     g.level.assign(n, -1000.0f);
     g.ground.assign(n, 0.0f);
     g.wet.assign(n, 0);
+    g.sim.assign(n, 1);  // los cuerpos nacen activos: updateSim apaga los que sobran
+    g.tgt.assign(n, 0.0f);
     for (size_t s = 0; s < n; ++s) {
         b3BodyDef bd = b3DefaultBodyDef();
         bd.type = b3_dynamicBody;
@@ -125,6 +160,45 @@ float WaterSim::swellAt(double x, double z, double time, float* velocity) const 
 float WaterSim::restLevel(double x, double z) const {
     const float wl = m_terrain->waterLevel(x, z);
     return std::max(wl, m_terrain->params().seaLevel);
+}
+
+float WaterSim::surfaceAt(double x, double z) const {
+    const float sea = m_terrain->params().seaLevel;
+    // mar de fondo como wsSwell (water_sim.slang): suave entre esquinas y apagado hacia el borde de su ventana
+    auto swell = [&]() -> float {
+        const Grid& g = m_swell;
+        if (!g.active) return 0.0f;
+        const double px = x / double(g.cell), pz = z / double(g.cell);
+        const i64 i = i64(std::floor(px)), j = i64(std::floor(pz));
+        if (i < g.oi || j < g.oj || i + 1 >= g.oi + kN || j + 1 >= g.oj + kN) return 0.0f;
+        auto at = [&](i64 a, i64 b) { const int s = slotOf(a, b); return glm::mix(g.prevY[s], g.y[s], m_drawSwellAlpha); };
+        float fu = float(px - double(i)), fv = float(pz - double(j));
+        fu = fu * fu * (3.0f - 2.0f * fu), fv = fv * fv * (3.0f - 2.0f * fv);
+        const float h = glm::mix(glm::mix(at(i, j), at(i + 1, j), fu), glm::mix(at(i, j + 1), at(i + 1, j + 1), fu), fv);
+        const double half = double(kN) * 0.5;
+        const double q = std::max(std::abs(px - double(g.oi) - half), std::abs(pz - double(g.oj) - half)) / half;
+        return h * (1.0f - glm::smoothstep(0.7f, 0.97f, float(q)));
+    };
+    // malla cercana (modo 4 de water.slang): cada celda con sus cuatro esquinas mojadas, en dos triangulos
+    const Grid& g = m_near;
+    if (g.active) {
+        const double fx = x / double(g.cell), fz = z / double(g.cell);
+        const i64 i = i64(std::floor(fx)), j = i64(std::floor(fz));
+        if (i >= g.oi && j >= g.oj && i + 1 < g.oi + kN && j + 1 < g.oj + kN) {
+            const int sa = slotOf(i, j), sb = slotOf(i + 1, j), sc = slotOf(i, j + 1), sd = slotOf(i + 1, j + 1);
+            if (g.wet[sa] && g.wet[sb] && g.wet[sc] && g.wet[sd]) {
+                auto H = [&](int s) { return g.level[s] + glm::mix(g.prevY[s], g.y[s], m_drawAlpha); };
+                const float u = float(fx - double(i)), v = float(fz - double(j));
+                float h = u + v <= 1.0f ? H(sa) + (H(sb) - H(sa)) * u + (H(sc) - H(sa)) * v
+                                        : H(sd) + (H(sc) - H(sd)) * (1.0f - u) + (H(sb) - H(sd)) * (1.0f - v);
+                if (std::abs(g.level[sa] - sea) < 0.02f) h += swell();
+                return h;
+            }
+        }
+    }
+    const float level = restLevel(x, z);
+    if (m_terrain->height(x, z) >= level) return -1000.0f;
+    return level + (std::abs(level - sea) < 0.02f ? swell() : 0.0f);
 }
 
 // Columna que entra en la rejilla: hay agua? a que nivel? Nace ya con el movimiento que le toca
@@ -221,7 +295,7 @@ void WaterSim::recenter(Grid& g, const dvec3& focus, bool sea) {
 // Aplica a cada columna su fuerza y da el paso de Box3D
 void WaterSim::integrate(Grid& g, float dt) {
     for (int s = 0; s < kN * kN; ++s) {
-        if (!g.wet[s]) continue;
+        if (!g.sim[s]) continue;
         b3Body_ApplyForceToCenter(g.body[s], {0.0f, g.acc[s] * g.mass + g.push[s], 0.0f}, false);
         g.push[s] = 0.0f;
     }
@@ -230,9 +304,12 @@ void WaterSim::integrate(Grid& g, float dt) {
     const b3BodyEvents ev = b3World_GetBodyEvents(g.world);
     for (int e = 0; e < ev.moveCount; ++e) {
         const size_t s = size_t(reinterpret_cast<uintptr_t>(ev.moveEvents[e].userData));
-        if (!g.wet[s]) continue;
+        if (!g.sim[s]) continue;
         g.y[s] = float(double(ev.moveEvents[e].transform.p.y) - double(g.level[s]));
     }
+    // sin fisica: el movimiento de siempre, sin ondas
+    for (int s = 0; s < kN * kN; ++s)
+        if (g.wet[s] && !g.sim[s]) g.y[s] = g.tgt[s];
 }
 
 void WaterSim::stepNear(float dt) {
@@ -270,21 +347,23 @@ void WaterSim::stepNear(float dt) {
             const i64 i = g.oi + a, j = g.oj + b;
             const int s = slotOf(i, j);
             g.acc[s] = 0.0f;
-            if (!g.wet[s]) continue;
+            g.tgt[s] = m_target[s];
+            if (!g.sim[s]) continue;
             const float w = g.y[s] - m_target[s];
             float f = m_target[s] * accK - g.w0sq * w;
             auto link = [&](i64 ni, i64 nj) {
                 const int q = slotOf(ni, nj);
                 if (!g.wet[q] || std::abs(g.level[q] - g.level[s]) > 0.3f) return;  // orilla o salto: la onda rebota
+                // (una vecina sin fisica sigue su temblor: para la onda es agua en reposo)
                 f += g.k * ((g.y[q] - m_target[q]) - w);
             };
             if (a > 0) link(i - 1, j);
             if (a + 1 < kN) link(i + 1, j);
             if (b > 0) link(i, j - 1);
             if (b + 1 < kN) link(i, j + 1);
-            // el borde de la ventana absorbe: fuera de ella solo queda el temblor
-            const int e = std::min(std::min(a, kN - 1 - a), std::min(b, kN - 1 - b));
-            const float damp = g.gamma + (e < 7 ? 5.0f * sqr(float(7 - e) / 7.0f) : 0.0f);
+            // el borde de la ventana y el del radio con fisica absorben: fuera solo queda el temblor
+            const float e = std::min(float(std::min(std::min(a, kN - 1 - a), std::min(b, kN - 1 - b))), radiusMargin(g, i, j));
+            const float damp = g.gamma + (e < 7.0f ? 5.0f * sqr((7.0f - e) / 7.0f) : 0.0f);
             const float vw = (w - (g.prevY[s] - m_targetPrev[s])) / dt;
             g.acc[s] = f - damp * vw;
         }
@@ -315,6 +394,9 @@ void WaterSim::stepSwell(float dt) {
             const int s = slotOf(i, j);
             g.acc[s] = 0.0f;
             if (!g.wet[s]) continue;
+            // hondo: el viento la lleva a su altura; somero: el fondo se come la ola
+            const float depth = g.level[s] - g.ground[s];
+            const float shoal = 1.0f - glm::smoothstep(1.0f, 7.0f, depth);
             float tgt = 0.0f, tv = 0.0f, wind = 0.0f;
             for (int t = 0; t < nt; ++t) {
                 const Train& tr = m_trains[t];
@@ -324,7 +406,9 @@ void WaterSim::stepSwell(float dt) {
                 tv -= tr.amp * tr.omega * cs;
                 wind += tr.amp * tr.drive * sn;
             }
-            const int e = std::min(std::min(a, kN - 1 - a), std::min(b, kN - 1 - b));
+            g.tgt[s] = tgt * (1.0f - shoal);  // sin fisica: la ola de mar abierto, apagada en lo somero
+            if (!g.sim[s]) continue;
+            const float e = std::min(float(std::min(std::min(a, kN - 1 - a), std::min(b, kN - 1 - b))), radiusMargin(g, i, j));
             const float y = g.y[s], v = (y - g.prevY[s]) / dt;
             float f = wind - g.w0sq * y;
             auto link = [&](bool in, i64 ni, i64 nj, float dx, float dz) {
@@ -339,10 +423,7 @@ void WaterSim::stepSwell(float dt) {
             link(a + 1 < kN, i + 1, j, g.cell, 0.0f);
             link(b > 0, i, j - 1, 0.0f, -g.cell);
             link(b + 1 < kN, i, j + 1, 0.0f, g.cell);
-            // hondo: el viento la lleva a su altura; somero: el fondo se come la ola
-            const float depth = g.level[s] - g.ground[s];
-            const float shoal = 1.0f - glm::smoothstep(1.0f, 7.0f, depth);
-            const float edge = e < 6 ? 2.0f * sqr(float(6 - e) / 6.0f) : 0.0f;
+            const float edge = e < 6.0f ? 2.0f * sqr((6.0f - e) / 6.0f) : 0.0f;
             f -= (g.gamma * (1.0f - shoal) + edge) * (v - tv) + shoal * 2.5f * v;
             f -= edge * 0.5f * (y - tgt);
             g.acc[s] = f;
@@ -354,15 +435,23 @@ void WaterSim::step(float dt, const dvec3& focus) {
     if (!m_terrain || dt <= 0.0f) return;
     Timer timer;
     m_dt = dt;
+    m_focus = focus;
     recenter(m_near, focus, false);
     recenter(m_swell, focus, true);
-    if (m_near.active) stepNear(dt);
+    if (m_near.active) {
+        updateSim(m_near, dt);
+        stepNear(dt);
+    }
     // el mar de fondo (olas de 23 a 58 m) va a la mitad de pasos, de doble duracion; frame() lo interpola
     m_swellOdd = !m_swellOdd;
-    if (m_swell.active && !m_swellOdd) stepSwell(dt * 2.0f);
+    if (m_swell.active && !m_swellOdd) {
+        updateSim(m_swell, dt * 2.0f);
+        stepSwell(dt * 2.0f);
+    }
     m_time += double(dt);
     m_stats.stepMs = float(timer.millis());
-    m_stats.columns = (m_near.active ? m_near.wetCount : 0u) + (m_swell.active ? m_swell.wetCount : 0u);
+    m_stats.columns = (m_near.active ? m_near.simCount : 0u) + (m_swell.active ? m_swell.simCount : 0u);
+    m_stats.wetColumns = (m_near.active ? m_near.wetCount : 0u) + (m_swell.active ? m_swell.wetCount : 0u);
 }
 
 float WaterSim::bilinear(const Grid& g, double x, double z) const {
@@ -398,7 +487,7 @@ void WaterSim::push(const dvec3& p, float radius, const vec3& velocity) {
         for (i64 i = i0; i <= i1; ++i) {
             if (i < g.oi || j < g.oj || i >= g.oi + kN || j >= g.oj + kN) continue;
             const int s = slotOf(i, j);
-            if (!g.wet[s]) continue;
+            if (!g.sim[s]) continue;
             const float surf = g.level[s] + g.y[s];
             const float sub = glm::clamp((surf - float(p.y) + radius) / (2.0f * radius), 0.0f, 1.0f);  // parte sumergida
             const float deep = glm::clamp(1.0f - (surf - float(p.y) - radius) / 1.6f, 0.0f, 1.0f);     // lo hondo no llega arriba
@@ -425,7 +514,7 @@ template <class F> void WaterSim::spread(const dvec3& p, float reach, F&& f) {
             for (i64 i = i0; i <= i1; ++i) {
                 if (i < g.oi || j < g.oj || i >= g.oi + kN || j >= g.oj + kN) continue;
                 const int s = slotOf(i, j);
-                if (!g.wet[s]) continue;
+                if (!g.sim[s]) continue;
                 const float l = glm::length(vec2(float(double(i) * g.cell - p.x), float(double(j) * g.cell - p.z)));
                 const float w = sqr(std::max(0.0f, 1.0f - l / reach));
                 if (pass == 0) total += w;
@@ -519,6 +608,7 @@ void WaterSim::frame(float dt, float alpha) {
     m_fx.erase(std::remove_if(m_fx.begin(), m_fx.end(), [](const Fx& f) { return f.age >= f.life; }), m_fx.end());
 
     const double t = m_time - double(m_dt) * double(1.0f - alpha);
+    m_drawAlpha = alpha;
     m_gpu[0] = vec4(float(m_near.oi), float(m_near.oj), float(kN), m_near.active ? 1.0f : 0.0f);
     m_gpu[1] = vec4(m_near.cell, float(std::fmod(t * double(kAmbientHz), 1.0)), kHeightScale, float(m_fx.size()));
     m_gpu[2] = vec4(float(m_swell.oi), float(m_swell.oj), float(kN), m_swell.active ? 1.0f : 0.0f);
@@ -537,6 +627,7 @@ void WaterSim::frame(float dt, float alpha) {
         }
     }
     const float swellAlpha = (alpha + (m_swellOdd ? 1.0f : 0.0f)) * 0.5f;
+    m_drawSwellAlpha = swellAlpha;
     if (m_swell.active) {
         float* o = &m_gpu[kGpuHeader + kGpuNear].x;
         for (int s = 0; s < kN * kN; ++s) o[s] = glm::mix(m_swell.prevY[s], m_swell.y[s], swellAlpha);

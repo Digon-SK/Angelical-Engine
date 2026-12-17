@@ -127,6 +127,8 @@ int Engine::run(Application& app, int argc, char** argv) {
     }
     physics.init(terrain);
     water.init(terrain);
+    // el agua solo tiene fisica cerca del jugador (m): la ventana cercana mide 32 m y la del mar de fondo 256 m
+    water.setRadii(config.getFloat("physics.water_radius", 12.0f), config.getFloat("physics.water_swell_radius", 80.0f));
     foliage.init(terrain, tp.seed);
     foliageFar.init(terrain, tp.seed ^ 0x5bd1e995u, 512.0f);
     // arboles, rocas y gigantes hacen sombra en el prelight horneado
@@ -198,7 +200,8 @@ int Engine::run(Application& app, int argc, char** argv) {
             static int n = 0;
             acc += water.stats().stepMs, peak = std::max(peak, double(water.stats().stepMs)), since += dt, ++n;
             if (since > 2.0) {
-                HZ_INFO("CPU agua (Box3D): %.3f ms por paso, maximo %.3f, %u columnas", acc / n, peak, water.stats().columns);
+                HZ_INFO("CPU agua (Box3D): %.3f ms por paso, maximo %.3f, %u columnas con fisica de %u con agua", acc / n, peak,
+                        water.stats().columns, water.stats().wetColumns);
                 acc = peak = since = 0.0, n = 0;
             }
         }
@@ -213,6 +216,7 @@ int Engine::run(Application& app, int argc, char** argv) {
         }
         m_prof[4] += lap();
 
+        renderer.setCameraWaterSurface(settings.water ? water.surfaceAt(camera.position.x, camera.position.z) : -1000.0f);
         const bool rendered = renderer.render(camera, dayNight.state(), m_time);
         if (renderer.screenshotDone()) window.requestClose();  // HZ_SCREENSHOT: captura y sale
         m_prof[5] += lap();
@@ -239,12 +243,11 @@ int Engine::run(Application& app, int argc, char** argv) {
             const TerrainStats& ts = renderer.terrain().stats();
             char title[512];
             std::snprintf(title, sizeof(title),
-                          "%s | %.0f FPS (%.2f ms) | CPU juego %.1f veg %.1f terr %.1f fis %.1f enc %.1f render %.1f | %ux%u | Terreno %u nodos %uk tri (%u/%u, %u pend.) | Veg. %u inst | %u draws | %02d:%02d | %s | %s | %s",
+                          "%s | %.0f FPS (%.2f ms) | CPU juego %.1f veg %.1f terr %.1f fis %.1f enc %.1f render %.1f | %ux%u | Terreno %u nodos %uk tri (%u/%u, %u pend.) | Veg. %u inst | %u draws | %02d:%02d | %s | %s",
                           app.title().c_str(), m_fps, 1000.0f / std::max(m_fps, 1.0f), m_profileMs[0], m_profileMs[1],
                           m_profileMs[2], m_profileMs[3], m_profileMs[4], m_profileMs[5], rs.internalWidth, rs.internalHeight,
                           rs.terrainNodesDrawn, rs.terrainTriangles / 1000u, ts.resident, ts.capacity, ts.pending, foliage.stats().drawnInstances + foliageFar.stats().drawnInstances, rs.drawCalls,
-                          int(dayNight.timeOfDay), int(std::fmod(dayNight.timeOfDay, 1.0f) * 60.0f), toString(settings.style),
-                          toString(settings.lighting), toString(settings.preset));
+                          int(dayNight.timeOfDay), int(std::fmod(dayNight.timeOfDay, 1.0f) * 60.0f), toString(settings.lighting), toString(settings.preset));
             window.setTitle(title);
         }
     }
